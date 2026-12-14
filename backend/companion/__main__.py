@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import socket
+import sys
 
 import uvicorn
 
@@ -13,6 +14,8 @@ from .config import Config
 
 async def serve(args):
     config = Config(demo=args.demo, codex_validation_thread=args.codex_validation_thread)
+    if args.token_stdin:
+        config.token = sys.stdin.readline(256).strip()
     app = create_app(config)
     sock = socket.socket()
     sock.bind(("127.0.0.1", args.port))
@@ -46,6 +49,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--parent", type=int)
+    parser.add_argument("--token-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--demo", action="store_true", help="Explicit test adapters; no real AI")
     parser.add_argument(
         "--codex-validation-thread",

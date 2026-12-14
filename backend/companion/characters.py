@@ -2,6 +2,7 @@ import shutil
 import stat
 import struct
 import tempfile
+import wave
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -59,7 +60,7 @@ def validate_character(root: Path) -> Character:
     manifest = safe_asset(root, "character.json")
     if manifest.stat().st_size > 64 * 1024:
         raise ValueError("Character manifest is too large")
-    character = Character.model_validate_json(manifest.read_text())
+    character = Character.model_validate_json(manifest.read_bytes())
     decoded_bytes = 0
     unique_images = set()
     ids = set()
@@ -87,14 +88,17 @@ def validate_character(root: Path) -> Character:
     if not character.layers and not character.procedural:
         raise ValueError("Character requires layers")
     if character.voice:
-        import wave
-
         voice = safe_asset(root, character.voice.audio)
-        with wave.open(str(voice)) as wav:
-            if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
-                raise ValueError("Voice reference must be mono PCM16 WAV")
-            if not 2 <= wav.getnframes() / wav.getframerate() <= 20:
-                raise ValueError("Voice reference must contain 2–20 seconds")
+        try:
+            with wave.open(str(voice)) as wav:
+                if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                    raise ValueError("Voice reference must be mono PCM16 WAV")
+                if not wav.getframerate() or not 2 <= wav.getnframes() / wav.getframerate() <= 20:
+                    raise ValueError("Voice reference must contain 2–20 seconds")
+                if wav.getnframes() * 2 > voice.stat().st_size:
+                    raise ValueError("Voice reference is truncated")
+        except (wave.Error, EOFError, struct.error):
+            raise ValueError("Invalid WAV voice reference") from None
     return character
 
 

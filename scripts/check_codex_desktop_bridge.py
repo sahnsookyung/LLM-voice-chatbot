@@ -6,7 +6,6 @@ Only the temporary desktop and host created by this probe are stopped afterward.
 
 import asyncio
 import json
-import os
 import shlex
 import sys
 import tempfile
@@ -21,6 +20,7 @@ from companion.codex_bridge import bridge_socket, process_matches, read_state
 from companion.codex_host_lifecycle import restart_idle_host
 from companion.codex_rpc import CodexRPC
 from companion.codex_security import BUNDLED_CLI
+from companion.config import runtime_environment
 
 
 async def stop_owned(pid, created, executable, preserve=()):
@@ -81,15 +81,13 @@ async def run():
             + ' "$@"\n'
         )
         shim.chmod(0o700)
-        env = dict(os.environ)
+        env = runtime_environment()
         env.update(
             CODEX_HOME=str(home),
             CODEX_ELECTRON_USER_DATA_PATH=str(profile),
             CODEX_CLI_PATH=str(shim),
             CODEX_APP_SERVER_FORCE_CLI="1",
         )
-        env.pop("CODEX_APP_SERVER_USE_LOCAL_DAEMON", None)
-        env.pop("CODEX_APP_SERVER_WS_URL", None)
         process = await asyncio.create_subprocess_exec(
             str(desktop_exe),
             "--user-data-dir=" + str(profile),

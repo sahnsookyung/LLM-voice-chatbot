@@ -110,7 +110,7 @@ extension AppModel {
     catch { notice = error.localizedDescription }
   }
 
-  func chooseBackend(_ value: String) async {
+  func chooseBackend(_ value: String, conversation: String? = nil) async {
     guard !backendBusy, value != backend else { return }
     backendBusy = true
     defer { backendBusy = false }
@@ -123,7 +123,7 @@ extension AppModel {
       messages = []; transcript = ""; recognitionStatus = ""
       memoryGB = 0; latency = nil
       setAutomationActive?(false)
-      await connect()
+      await connect(conversation: conversation)
     } catch {
       notice = error.localizedDescription
       codexReadiness = (try? await request("codex/status") as? [String: Any]) ?? codexReadiness
@@ -196,8 +196,7 @@ extension AppModel {
       if let id = event["turn_id"] as? String { audio.beginTurn(id) }
     case "codex_automation": setAutomationActive?(event["active"] as? Bool ?? false)
     case "codex_disconnected", "codex_audio_failed":
-      mute(); audio.stopPlayback(); connected = false; setAutomationActive?(false)
-      notice = event["message"] as? String ?? "Codex disconnected. Reconnect before continuing."
+      disconnect(event["message"] as? String ?? "Codex disconnected. Reconnect before continuing.")
     default: break
     }
     return true
@@ -258,7 +257,7 @@ struct CodexSettingsView: View {
         Text("Release does not submit a recording. End voice stops audio; Stop task interrupts work.").font(.caption)
         CodexTaskSettingsView(model: model)
         Button("Export Codex timings (no audio or text)…") { model.exportHistory(diagnostics: true) }
-        Button("Reconnect and reload canonical history") { Task { await model.connect() } }
+        Button("Reconnect and reload canonical history") { Task { await model.reconnect() } }
       }
     }
   }

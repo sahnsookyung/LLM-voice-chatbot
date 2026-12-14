@@ -153,6 +153,107 @@ async def test_release_during_preparation_keeps_all_audio(capture_session):
     assert s.detector is None  # PTT never initializes VAD/Smart Turn.
 
 
+@pytest.mark.parametrize("manual", [False, True])
+async def test_recording_limit_and_simultaneous_release_finalize_once(capture_session, manual):
+    s, events = capture_session
+    await s.start_listening("ptt", speak=False)
+    consumer = s.audio_task
+    s.recording = bytearray(60 * 32000 - 20)
+    s.utterance_samples = len(s.recording) // 2
+    await s.input_audio(bytes(80))
+    await s.input_audio(bytes(80))
+    if manual:
+        await s.request_commit(s.capture_id)
+    await asyncio.wait_for(consumer, 1)
+    await asyncio.wait_for(s.final_task, 1)
+    await asyncio.wait_for(s.task, 1)
+    assert not s.listening and not s.queued_capture_bytes
+    assert s.recognizer.chunks == [bytes(20)]
+    assert sum(e["type"] == "turn" for e in events) == 1
+    assert s.sent_samples == 0
+    assert s.store.messages(s.conversation)[-1]["status"] == "complete"
+
+
+@pytest.mark.parametrize("action", ["edit", "retry", "use_draft"])
+async def test_recovery_respects_silent_voice_replies(capture_session, action):
+    s, _ = capture_session
+    await s.start_listening("ptt", speak=False)
+    await s.mute()
+    s.failed_recording = (s.capture_id, bytes(20), "draft")
+
+    async def transcribe(*args):
+        return "retry"
+
+    s.final_recognizer.transcribe = transcribe
+    await s.transcription_action(action, s.capture_id, "edit")
+    if action == "retry":
+        await s.final_task
+    await asyncio.wait_for(s.task, 1)
+    assert s.sent_samples == 0
+    assert s.store.messages(s.conversation)[0]["generated"] == (
+        "draft" if action == "use_draft" else action
+    )
+
+
+async def test_accurate_worker_warms_during_capture_when_startup_was_interrupted(capture_session):
+    s, events = capture_session
+    s.config.demo = False
+    warmed = asyncio.Event()
+
+    async def prepare():
+        warmed.set()
+
+    s.final_recognizer.prepare = prepare
+    await s.start_listening("ptt")
+    await asyncio.wait_for(warmed.wait(), 1)
+    assert s.listening and s.recognition_ready.is_set()
+    assert any(e.get("worker") == "final_recognition" and e["ready"] for e in events)
+
+
+async def test_cancelling_before_the_first_delta_does_not_leave_a_pending_turn(capture_session):
+    s, _ = capture_session
+    await s.reply("First")
+    await s.stop()
+    assert s.store.messages(s.conversation)[-1]["status"] == "interrupted"
+
+
+async def test_late_playback_ack_cannot_resurrect_a_cancelled_clause(capture_session):
+    s, _ = capture_session
+    await s.reply("First")
+    async with asyncio.timeout(2):
+        while not s.boundaries:
+            await asyncio.sleep(0.01)
+    await s.stop()
+    s.acknowledge(s.turn_id, s.sent_samples)
+    row = s.store.messages(s.conversation)[-1]
+    assert row["status"] == "interrupted" and row["delivered"] == ""
+
+
+async def test_tiny_packets_cannot_deadlock_prebuffering():
+    from companion.audio_reservoir import AudioReservoir
+
+    queue = AudioReservoir()
+    for _ in range(queue.max_items):
+        await queue.put((bytes(2), None))
+    await asyncio.wait_for(queue.begin_clause(), 1)
+    assert queue.bytes == queue.max_items * 2
+
+
+async def test_empty_synthesis_never_marks_text_as_heard(capture_session):
+    s, events = capture_session
+
+    class Silent(DemoSpeech):
+        async def generate(self, *args):
+            yield b""
+
+    s.speech = Silent()
+    await s.reply("Hello")
+    await asyncio.wait_for(s.task, 1)
+    assert not s.delivered
+    assert any(event["type"] == "error" for event in events)
+    assert s.store.messages(s.conversation)[-1]["status"] == "interrupted"
+
+
 async def test_stale_frames_and_duplicate_frames_cannot_reach_recognition(capture_session):
     s, events = capture_session
     identifier = str(uuid.uuid4())

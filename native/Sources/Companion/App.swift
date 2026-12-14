@@ -253,10 +253,21 @@ private let accent = Color(red: 0.21, green: 0.43, blue: 0.39)
 private let paper = Color(red: 0.97, green: 0.96, blue: 0.93)
 struct CompanionView: View {
   @ObservedObject var model: AppModel
-  @State private var draft = ""
+  private var draft: Binding<String> {
+    let key = model.draftKey
+    return Binding(get: { model.drafts[key] ?? "" }, set: { model.drafts[key] = $0.isEmpty ? nil : $0 })
+  }
   @State private var page = "Conversation"
   @State private var memory = ""
   @State private var editingMemory: String?
+  @State private var savingMemory = false
+  @State private var deletion: Deletion?
+  private enum Deletion: Identifiable {
+    case memory(String), conversation(String)
+    var id: String {
+      switch self { case .memory(let id), .conversation(let id): return id }
+    }
+  }
   @State private var creatingCharacter = false
   @State private var newName = ""
   @State private var newPersona =
@@ -292,7 +303,7 @@ struct CompanionView: View {
         VStack(alignment: .leading, spacing: 8) {
           HStack {
             Circle().fill(model.connected ? accent : .orange).frame(width: 6, height: 6)
-            Text(model.demo ? "Development preview" : "On your Mac").font(
+            Text(model.demo ? "Development preview" : model.isCodex ? "Codex · OpenAI" : "On your Mac").font(
               .system(size: 11, weight: .medium))
           }
           Text("English · 한국어 · 日本語").font(.system(size: 10)).foregroundStyle(.secondary)
@@ -314,10 +325,12 @@ struct CompanionView: View {
           Spacer()
           if page == "Conversation" {
             Button {
-              Task { await model.openConversation(nil) }
+              if model.isCodex { model.newCodexConversation() }
+              else { Task { await model.openConversation(nil) } }
             } label: {
               Image(systemName: "square.and.pencil")
             }.help("New conversation").buttonStyle(.borderless)
+              .disabled(model.backendBusy || model.codexValidation || (model.isCodex && !model.connected))
           }
           Button { model.overlayVisible.toggle() } label: {
             Label(model.overlayVisible ? "Hide avatar" : "Show avatar",
@@ -334,13 +347,35 @@ struct CompanionView: View {
               model.notice = ""
             } label: {
               Image(systemName: "xmark")
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).accessibilityLabel("Dismiss notice")
           }.padding(12).background(Color.orange.opacity(0.09)).padding(.horizontal, 24).padding(
             .top, 12)
         }
         content
       }.background(Color(red: 0.995, green: 0.989, blue: 0.974))
     }.foregroundStyle(ink).tint(accent).preferredColorScheme(.light)
+      .alert(item: $deletion) { item in
+        let title: String
+        let message: String
+        switch item {
+        case .memory:
+          title = "Delete this memory?"
+          message = "This permanently removes the saved fact. Past conversations stay in history."
+        case .conversation:
+          title = "Delete this conversation?"
+          message = "This permanently removes all messages in this local conversation."
+        }
+        return Alert(title: Text(title), message: Text(message), primaryButton: .destructive(Text("Delete")) {
+          Task {
+            switch item {
+            case .memory(let id):
+              if await model.deleteMemory(id), editingMemory == id { memory = ""; editingMemory = nil }
+            case .conversation(let id):
+              await model.deleteConversation(id)
+            }
+          }
+        }, secondaryButton: .cancel())
+      }
       .sheet(isPresented: $creatingCharacter) {
         VStack(alignment: .leading, spacing: 18) {
           Text("Create a character").font(.title2)
@@ -398,15 +433,15 @@ struct CompanionView: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 20) {
           Toggle("Show desktop avatar", isOn: $model.overlayVisible)
-          Picker("Character", selection: $model.characterID) {
+          Picker("Character", selection: Binding(get: { model.characterID }, set: { id in
+            model.command(["type": "character", "character_id": id])
+          })) {
             ForEach(model.characters.compactMap { $0["id"] as? String }, id: \.self) {
               id in
               Text(model.characters.first { $0["id"] as? String == id }?["name"] as? String ?? id)
                 .tag(id)
             }
-          }.onChange(of: model.characterID) { _, id in
-            model.command(["type": "character", "character_id": id])
-          }
+          }.disabled(!model.connected)
           if model.characterID == "ari" {
             HStack {
               Picker("Appearance", selection: $model.visualMode) {
@@ -504,17 +539,20 @@ struct CompanionView: View {
             Button(editingMemory == nil ? "Save with my approval" : "Approve changes") {
               let text = memory
               let identifier = editingMemory
-              memory = ""
-              editingMemory = nil
+              savingMemory = true
               Task {
-                if let identifier {
-                  await model.editMemory(identifier, text: text)
-                } else {
-                  await model.saveMemory(text)
+                defer { savingMemory = false }
+                if await model.saveMemory(text, editing: identifier), memory == text, editingMemory == identifier {
+                  memory = ""
+                  editingMemory = nil
                 }
               }
-            }.disabled(memory.trimmingCharacters(in: .whitespaces).isEmpty)
+            }.disabled(savingMemory || memory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || memory.unicodeScalars.count > 1000)
+            if editingMemory != nil {
+              Button("Cancel") { editingMemory = nil; memory = "" }
+            }
           }
+          if memory.unicodeScalars.count > 1000 { Text("Shorten this memory to 1,000 characters.").foregroundStyle(.red) }
           ForEach(model.memories.compactMap { $0["id"] as? String }, id: \.self) { id in
             HStack {
               Text(model.memories.first { $0["id"] as? String == id }?["text"] as? String ?? "")
@@ -526,10 +564,10 @@ struct CompanionView: View {
                   model.memories.first { $0["id"] as? String == id }?["text"] as? String ?? ""
               }.buttonStyle(.borderless)
               Button(role: .destructive) {
-                Task { await model.deleteMemory(id) }
+                deletion = .memory(id)
               } label: {
                 Image(systemName: "trash")
-              }.buttonStyle(.borderless)
+              }.buttonStyle(.borderless).accessibilityLabel("Delete memory")
             }
           }
           if model.memories.isEmpty {
@@ -543,10 +581,10 @@ struct CompanionView: View {
           if model.isCodex { CodexTaskPicker(model: model) }
           Text("Local history").font(.headline)
           HStack {
-            Button("New conversation") {
+            Button("New local conversation") {
               page = "Conversation"
               Task { await model.openConversation(nil) }
-            }
+            }.disabled(model.backendBusy || model.codexValidation)
             Spacer()
             Button("Export history…") { model.exportHistory() }
           }
@@ -565,13 +603,13 @@ struct CompanionView: View {
                     Text("Local · Current conversation").font(.caption).foregroundStyle(.secondary)
                   }
                 }
-              }.buttonStyle(.plain)
+              }.buttonStyle(.plain).disabled(model.backendBusy || model.codexValidation)
               Spacer()
               Button(role: .destructive) {
-                Task { await model.deleteConversation(id) }
+                deletion = .conversation(id)
               } label: {
                 Image(systemName: "trash")
-              }.disabled(id == model.conversationID).buttonStyle(.borderless)
+              }.disabled(id == model.conversationID).buttonStyle(.borderless).accessibilityLabel("Delete conversation")
             }.padding(14).background(.white, in: RoundedRectangle(cornerRadius: 10))
           }
         }.padding(30)
@@ -581,13 +619,21 @@ struct CompanionView: View {
         VStack(alignment: .leading, spacing: 24) {
           CodexSettingsView(model: model)
           if !model.isCodex {
+          if !model.connected {
+            Button("Reconnect to local conversation") { Task { await model.reconnect() } }
+              .disabled(model.state == "Connecting" || model.state == "Starting")
+          }
           VStack(alignment: .leading, spacing: 10) {
             Text("Performance").font(.headline)
-            Picker("Mode", selection: $model.profile) {
-              Text("Everyday · 9B").tag("everyday")
-              Text("Quiet · 4B").tag("quiet")
-            }.pickerStyle(.segmented).onChange(of: model.profile) { _, value in
+            Picker("Mode", selection: Binding(get: { model.profile }, set: { value in
               model.command(["type": "profile", "profile": value])
+            })) {
+              Text("Everyday · 9B").tag("everyday").disabled(!model.availableProfiles.contains("everyday"))
+              Text("Quiet · 4B").tag("quiet").disabled(!model.availableProfiles.contains("quiet"))
+            }.pickerStyle(.segmented).disabled(!model.connected)
+            if model.availableProfiles.count < 2 {
+              Text("Missing models can be installed with scripts/download_models.py. Reconnect after installation.")
+                .font(.caption).textSelection(.enabled)
             }
             Text(
               "Quiet leaves more room for your browser, editor, and other apps. Models unload after ten minutes without a conversation."
@@ -730,7 +776,7 @@ struct CompanionView: View {
         if model.transcriptStatus == "failed" {
           HStack {
             Button("Retry") { model.recoverTranscription("retry") }
-            Button("Edit") { draft = model.transcript }
+            Button("Edit") { draft.wrappedValue = model.transcript }
             Button("Use draft") { model.recoverTranscription("use_draft") }.disabled(model.transcript.isEmpty)
           }.padding(.bottom, 10)
         }
@@ -741,15 +787,16 @@ struct CompanionView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         HStack(alignment: .bottom) {
-          TextField("Say something…", text: $draft, axis: .vertical).textFieldStyle(.plain).font(
+          TextField("Say something…", text: draft, axis: .vertical).textFieldStyle(.plain).font(
             .system(size: 14)
           ).lineLimit(1...5).onSubmit { submit() }
+            .disabled(model.isCodex ? model.codex.threadID.isEmpty : model.conversationID.isEmpty)
           Button(action: submit) {
             Image(systemName: "arrow.up").font(.system(size: 14, weight: .semibold)).frame(
               width: 30, height: 30
             ).background(accent, in: Circle()).foregroundStyle(.white)
-          }.buttonStyle(.plain).disabled(
-            draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.canSend)
+          }.buttonStyle(.plain).accessibilityLabel("Send message").disabled(
+            draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.canSend)
         }.padding(16).background(.white, in: RoundedRectangle(cornerRadius: 16)).overlay(
           RoundedRectangle(cornerRadius: 16).stroke(ink.opacity(0.1), lineWidth: 1))
         if model.isCodex {
@@ -825,12 +872,10 @@ struct CompanionView: View {
   }
   func suggestion(_ text: String) -> some View {
     Button(text) { model.sendText(text) }.buttonStyle(.bordered).font(.system(size: 11)).disabled(
-      !model.connected)
+      !model.canSend)
   }
   func submit() {
-    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, model.connected else { return }
-    draft = ""
-    model.sendText(text)
+    let text = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    if model.sendText(text) { draft.wrappedValue = "" }
   }
 }

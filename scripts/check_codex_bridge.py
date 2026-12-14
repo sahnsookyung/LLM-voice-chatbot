@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 from companion.codex_bridge import bridge_socket, process_matches, read_state
 from companion.codex_rpc import CodexRPC
 from companion.codex_security import BUNDLED_CLI
+from companion.config import runtime_environment
 
 
 async def request(process, identifier, method, params):
@@ -70,7 +71,7 @@ async def run():
                 str(ROOT / ".venv/bin/python"),
                 str(entrypoint),
                 *arguments,
-                env={**os.environ, "CODEX_HOME": str(home)},
+                env={**runtime_environment(), "CODEX_HOME": str(home)},
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,

@@ -24,7 +24,7 @@ async def test_long_context_trim_preserves_a_stable_prefix(tmp_path):
     d = LocalDialogue(Config(data=tmp_path, token="t" * 64))
     await d.client.aclose()
     d.client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
-    d.worker = SimpleNamespace(url="http://test")
+    d.worker = SimpleNamespace(url="http://test", headers={})
 
     async def prepare(profile):
         pass
@@ -60,6 +60,23 @@ async def test_long_context_trim_preserves_a_stable_prefix(tmp_path):
 async def test_oversized_current_message_is_rejected(tmp_path):
     d = LocalDialogue(Config(data=tmp_path, token="t" * 64))
     await d.client.aclose()
+    d.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"count": 5000}))
+    )
+    d.worker = SimpleNamespace(url="http://test", headers={})
+
+    async def prepare(profile):
+        pass
+
+    d.prepare = prepare
+    with pytest.raises(SetupRequired, match="context"):
+        _ = [
+            x
+            async for x in d.generate(
+                [{"role": "system", "content": "X"}, {"role": "user", "content": "Y"}], "quiet"
+            )
+        ]
+    await d.client.aclose()
 
 
 @pytest.mark.asyncio
@@ -85,7 +102,7 @@ async def test_only_empty_dialogue_retries_with_fresh_prefix(tmp_path, responses
     d = LocalDialogue(Config(data=tmp_path, token="t" * 64))
     await d.client.aclose()
     d.client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
-    d.worker = SimpleNamespace(url="http://test")
+    d.worker = SimpleNamespace(url="http://test", headers={})
 
     async def prepare(profile):
         pass
@@ -97,21 +114,4 @@ async def test_only_empty_dialogue_retries_with_fresh_prefix(tmp_path, responses
     if calls == 2:
         assert requests[0]["messages"][0] != requests[1]["messages"][0]
         assert requests[0]["messages"][-1] == requests[1]["messages"][-1]
-    await d.client.aclose()
-    d.client = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"count": 5000}))
-    )
-    d.worker = SimpleNamespace(url="http://test")
-
-    async def prepare(profile):
-        pass
-
-    d.prepare = prepare
-    with pytest.raises(SetupRequired, match="context"):
-        _ = [
-            x
-            async for x in d.generate(
-                [{"role": "system", "content": "X"}, {"role": "user", "content": "Y"}], "quiet"
-            )
-        ]
     await d.client.aclose()

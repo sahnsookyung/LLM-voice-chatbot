@@ -1,4 +1,54 @@
-# Local validation — October 12–13, 2026
+# Local validation
+
+## December 14, 2026 review
+
+See the [architecture diagram](architecture.svg) for the two session paths and [protocol](PROTOCOL.md) for the wire format.
+
+| Issue found | Change and verification |
+| --- | --- |
+| The launcher passed authentication through inherited environment variables. Worker keys appeared in arguments, and oMLX could save them in settings. | The native app passes its launch token through a pipe. HTTP workers use separate random keys and receive a restricted environment. Real workers rejected unauthenticated model requests. Fresh settings, simulated upgrades and temporary logs retained none of the test keys. |
+| Local requests could inherit transport settings. Validation failures could echo rejected fields or expose file details. | The native session disables redirects and shared cookies, cache and credential storage. Worker clients ignore proxy environment variables. Errors omit rejected request bodies, memory approval requires the JSON boolean `true`, and malformed audio imports return a controlled error. |
+| A missing Everyday model blocked chat even with Quiet installed. Setup checks could miss a Metal failure. | Readiness reports installed profiles. The app offers a temporary Quiet fallback, disables missing profiles and preserves saved preferences. Diagnostics identify the missing model and report the Metal compiler separately. |
+| Voice input ignored Speak replies, and the Accurate recognizer could still be cold at release. | Capture, retry and draft recovery respect the speech preference. When warm-up is enabled, an interrupted startup can continue preparing Accurate recognition during capture. A failed preparation clears its progress indicator. |
+| Simultaneous release and the recording limit could stall or duplicate a submission. Very short packets could stall playback. | The limit closes the queue before finalization. Tests cover the release race, single submission, tiny packets and empty synthesis. |
+| Stopping immediately or receiving a late acknowledgment could leave a pending reply or change interrupted context. | Cancellation finalizes the turn and ignores stale progress. History distinguishes generated text from delivered clauses. |
+| A failed socket could trigger more failed sends. Empty chats cluttered history and drafts could follow the wrong conversation. | Reconnect waits for cleanup and reloads saved history without replay. Drafts stay in memory per conversation or Codex task. History and exports exclude empty chats. The Local history button starts a local conversation even when Codex is selected. |
+| Deletion lacked confirmation and failed edits could lose text. | Memory and history deletion require confirmation. A failed memory save keeps its edit. Oversized or disconnected message submissions leave the draft available. |
+| An updated desktop helper and changed startup flags broke shared-host attachment. | The launcher recognizes the tested desktop and matching schema for host `0.177.4`. It verifies the helper and desktop process chain. Seven isolated host checks and twelve isolated desktop checks passed. Live acceptance is still required. |
+| Switching characters could discard shared textures or replay a gesture. Imported art could scale incorrectly. | The renderer reuses shared textures, releases them once, uses the imported dimensions and clears one-shot gestures. The illustration remains visible while 3D loads. Packaged WebKit import and Chromium lifecycle checks passed. |
+
+### Checks run
+
+The release build and ad-hoc signature verification passed. All 421 Python tests, 32 Swift tests and 195 renderer tests passed. The Python run included local WebRTC loopback. Ruff passed. A native demo client exercised launch, chat, reconnect, empty-chat draft recovery, history switching and memory changes with disposable data.
+
+The real voice pipeline processed two synthetic hands-free turns through recognition, Quiet dialogue, Fish S2 Pro and simulated playback acknowledgments. An earlier cold run hit the recognition timeout. The successful run used normal warm-up. Cold-start performance and physical speaker latency remain unverified.
+
+To repeat the checks from the repository root after setup, use a Mac with the Quiet model installed. The worker and speech checks open local sockets. The desktop probe uses a disposable profile.
+
+```sh
+./scripts/build.sh
+codesign --verify --deep --strict "build/Local Companion.app"
+ARI_RTC_LOOPBACK=1 .venv/bin/pytest -q
+.venv/bin/ruff check backend tests scripts
+swift test --package-path native
+npm --prefix renderer test
+swiftc -parse-as-library native/Sources/Companion/{Model,Audio,SpeechTransport,LocalTransport,OverlayAppearance,Codex}.swift scripts/check_local_session.swift -o .build/check-local-session
+.build/check-local-session --demo
+PYTHONPATH=backend .venv/bin/python scripts/check_worker_privacy.py
+PYTHONPATH=backend .venv/bin/python scripts/test_voice_pipeline.py
+.venv/bin/python scripts/check_codex_bridge.py
+.venv/bin/python scripts/check_codex_desktop_bridge.py
+CLANG_MODULE_CACHE_PATH="$PWD/.cache/clang" swift scripts/check_renderer.swift "$PWD/build/Local Companion.app/Contents/Resources/renderer/index.html" --imports-only
+```
+
+### Remaining checks
+
+- The setup diagnostic found Quiet installed and Everyday missing. Everyday inference was not exercised in this review.
+- WebKit loaded the packaged illustration and 3D model, then reported the window as hidden during the resume check. The full animation sequence needs a visible Mac window. Rerun the last command without `--imports-only` for that check. A separate Chromium run exercised the packaged renderer’s hide, resume, expression, resize and character-switch behavior.
+- Physical microphone, echo cancellation, pronunciation, long-session performance, signed-in Codex voice, cross-client approvals and Computer Use still require live acceptance.
+- Credential checks cover the tested app and worker paths. They do not establish protection against other software running as the same macOS user. History exports can include personal content and should be kept private.
+
+## October 12–13, 2026
 
 Validated on the available M4 Pro MacBook Pro with 48 GB unified memory. These are local development measurements, not a standardized quality evaluation or a claim about every desktop workload.
 

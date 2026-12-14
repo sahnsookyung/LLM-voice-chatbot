@@ -13,7 +13,20 @@ __pycache__/
 .DS_Store
 *.sqlite*
 reports/local-*
-
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+.netrc
+.npmrc
+auth.json
+credentials.json
+companion-history*.json
+speech-diagnostics*.json
 
 renderer/.test-build/
 *.blend1

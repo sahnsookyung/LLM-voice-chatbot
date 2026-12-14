@@ -76,7 +76,13 @@ struct MicrophoneFraming {
         let (item, length) = self.queue.removeFirst()
         self.bytes -= length
         do { try await socket.send(item) }
-        catch { self.reset(); self.onFailure?(); return }
+        catch {
+          // A late failure on the previous socket must not reset a new connection.
+          guard self.epoch == generation, !Task.isCancelled else { return }
+          self.reset()
+          self.onFailure?()
+          return
+        }
       }
     }
   }

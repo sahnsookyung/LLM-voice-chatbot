@@ -23,9 +23,14 @@ from .codex_security import BUNDLED_CLI, validate_socket_directory
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE_SCRIPT = ROOT / "scripts/codex_desktop_bridge.py"
+DESKTOP_HELPER = Path(
+    "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/"
+    "Current/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"
+)
 MAX_MESSAGE = 16 * 1024 * 1024
+APP_TOOLS_KEY = "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled"
 PLUGIN_KEYS = {
-    "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled",
+    APP_TOOLS_KEY,
     "plugins.code-review@openai-bundled.mcp_servers.code-review.enabled",
 }
 
@@ -55,7 +60,10 @@ def is_desktop_server(arguments):
         else:
             plain.append(arg)
             index += 1
-    return plain == ["app-server", "--analytics-default-enabled"] and PLUGIN_KEYS <= keys
+    if plain != ["app-server", "--analytics-default-enabled"]:
+        return False
+    # The 0.177.4 desktop no longer sends the code-review override.
+    return PLUGIN_KEYS <= keys or keys == {APP_TOOLS_KEY, "features.code_mode_host"}
 
 
 def host_environment(source):
@@ -239,6 +247,11 @@ async def run_desktop_bridge(arguments):
     input_transport = output_transport = None
     try:
         parent = psutil.Process(os.getppid())
+        state.pop("helper_pid", None)
+        state.pop("helper_created", None)
+        if Path(parent.exe()).resolve() == DESKTOP_HELPER.resolve():
+            state.update(helper_pid=parent.pid, helper_created=parent.create_time())
+            parent = psutil.Process(parent.ppid())
         state.update(
             {
                 "bridge_pid": os.getpid(),

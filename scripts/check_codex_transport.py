@@ -8,7 +8,6 @@ Only the explicitly started isolated process is terminated on completion.
 import argparse
 import asyncio
 import json
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 from companion.codex_compat import BUNDLED_CLI, desktop_fingerprint
 from companion.codex_rpc import CodexRPC
+from companion.config import runtime_environment
 
 
 async def run():
@@ -27,7 +27,7 @@ async def run():
         directory.mkdir(mode=0o700)
         endpoint = directory / "app-server-control.sock"
         # CODEX_HOME is the provider's actual isolation setting, not a shell alias.
-        env = {**os.environ, "CODEX_HOME": str(home)}
+        env = {**runtime_environment(), "CODEX_HOME": str(home)}
         process = await asyncio.create_subprocess_exec(
             str(BUNDLED_CLI),
             "app-server",

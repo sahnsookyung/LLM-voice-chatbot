@@ -24,9 +24,11 @@ async function selectCharacter(event:Bridge){
 }
 window.companion=(event:Bridge)=>{
   latest={...latest,...event};
+  // One-shot actions belong to the current turn and must not replay on a character swap.
+  delete latest.gesture;
   if(event.character){void selectCharacter(event).catch(()=>report('The selected character could not load.'));return;}
   builtin?.event(event);legacy?.event(event);
 };
-window.characterStatus=(diagnostics=true)=>builtin?.status(diagnostics)??{kind:'imported',loaded:!!legacy};
+window.characterStatus=(diagnostics=true)=>builtin?.status(diagnostics)??{kind:'imported',loaded:!!legacy,...legacy?.status()};
 if(studio)mountStudio(host,event=>window.companion(event));
 window.webkit?.messageHandlers.character.postMessage({type:'ready'});

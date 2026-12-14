@@ -12,6 +12,7 @@ from websockets.exceptions import WebSocketException
 
 from .codex_bridge import (
     BRIDGE_SCRIPT,
+    DESKTOP_HELPER,
     bridge_directory,
     bridge_socket,
     process_matches,
@@ -19,9 +20,11 @@ from .codex_bridge import (
 )
 from .codex_rpc import CodexError, CodexRPC
 from .codex_security import BUNDLED_CLI
+from .config import runtime_environment
 
 DESKTOP = Path("/Applications/ChatGPT.app")
 INSPECTED_DESKTOPS = {
+    "5263f5ab0f2f08a8648e47b3b80adeada62d7718b75d894d4cca9b9044e5e86e": "7ede81fb62ca46db51d0af3205f107f58dc9629c0dd2d19df14d07001c3d2ea2",
     "75e397e2280dde93b70a85aa926f4282c728eacc84dfeb15ba7fb6ddd84628af": "59c1c2f4c78bf368f38d7ae8372d6d9da94b92c0c56ddf4e32278f4ed5cd803e",
     "2f231a64e6dd30111bcd09e03c149cd06c8679b25914842772423251c4608ded": "59c1c2f4c78bf368f38d7ae8372d6d9da94b92c0c56ddf4e32278f4ed5cd803e",
     "bf9c41fa9770fbfacfba93042ff71c24cb65c82935819377275faac08103383f": "8c745d3a424119540f488fc94a05bd0cdd4963cefa2d0d65e276835f1591b0a3",
@@ -93,7 +96,10 @@ def socket_path():
 
 async def command_output(*args, timeout=15):
     process = await asyncio.create_subprocess_exec(
-        *map(str, args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        *map(str, args),
+        env=runtime_environment(),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     try:
         out, _ = await asyncio.wait_for(process.communicate(), timeout)
@@ -219,7 +225,16 @@ async def desktop_socket_evidence(path, server_pid):
         if not process_matches(state["bridge_pid"], state["bridge_created"], python):
             return False
         bridge = psutil.Process(state["bridge_pid"])
-        if bridge.ppid() != state["desktop_pid"] or str(BRIDGE_SCRIPT) not in bridge.cmdline():
+        if str(BRIDGE_SCRIPT) not in bridge.cmdline():
+            return False
+        parent_pid = bridge.ppid()
+        if "helper_pid" in state:
+            if parent_pid != state["helper_pid"] or not process_matches(
+                parent_pid, state["helper_created"], DESKTOP_HELPER
+            ):
+                return False
+            parent_pid = psutil.Process(parent_pid).ppid()
+        if parent_pid != state["desktop_pid"]:
             return False
         return desktop_socket_attached(output, path, server_pid, client_pids={state["bridge_pid"]})
     except (OSError, ValueError, TypeError, KeyError, psutil.Error):

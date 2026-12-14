@@ -38,15 +38,28 @@ def main():
         print(f"{'OK     ' if found else 'MISSING'} {label}")
         if not found:
             missing.append(label)
-    result = subprocess.run(["xcrun", "metal", "--version"], capture_output=True, check=False)
-    print(("OK     " if result.returncode == 0 else "MISSING") + " Metal compiler")
+    try:
+        result = subprocess.run(["xcrun", "metal", "--version"], capture_output=True, check=False)
+        metal = result.returncode == 0
+    except FileNotFoundError:
+        metal = False
+    print(("OK     " if metal else "MISSING") + " Metal compiler")
+    if not metal:
+        print("Install Xcode and run xcodebuild -downloadComponent MetalToolchain.")
+    for label, profile in (("Everyday model", "everyday"), ("Quiet model", "quiet")):
+        if missing == [label]:
+            print(
+                f"To install just this model, run .venv/bin/python scripts/download_models.py {profile}"
+            )
+            print("The other dialogue model is installed. You can use it in Settings.")
+            return 1
     if missing:
         print(
             "Run scripts/setup.sh --models, scripts/create_voice.py with the TTS Python, then scripts/build.sh."
         )
-    else:
+    elif metal:
         print("All required local components are installed.")
-    return 1 if missing or result.returncode else 0
+    return 1 if missing or not metal else 0
 
 
 if __name__ == "__main__":

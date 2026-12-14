@@ -7,10 +7,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from companion.adapters import DemoDialogue, DemoSpeech
 from companion.app import create_app
 from companion.characters import import_bundle, validate_character
 from companion.config import Config
 from companion.protocol import audio_packet, decode_audio
+from companion.session import Session
 from companion.store import Store
 from companion.text import SpeechText, speech_language
 
@@ -168,6 +170,117 @@ def test_original_character_and_safe_import(tmp_path):
     assert import_bundle(path, tmp_path / "characters").id == "custom"
     with pytest.raises(ValueError):
         import_bundle(path, tmp_path / "characters")
+
+
+async def test_incomplete_model_install_and_empty_conversations(tmp_path, store):
+    from companion.config import PROFILES, model_ready
+
+    config = Config(root=tmp_path, data=tmp_path)
+    model = config.models / PROFILES["quiet"].model
+    model.mkdir(parents=True)
+    (model / "config.json").write_text("{}")
+    index = model / "model.safetensors.index.json"
+    index.write_text('{"weight_map":null}')
+    assert not model_ready(model)
+    index.write_text('{"weight_map":{"weight":"shard.safetensors"}}')
+    (model / "shard.safetensors").touch()
+    store.set_setting("profile", "everyday")
+    events = []
+
+    async def send(event):
+        events.append(event)
+
+    session = Session(config, store, send, send, DemoDialogue(), DemoSpeech())
+    try:
+        assert session.profile == "quiet" and "Everyday" in session.profile_notice
+        assert session.available_profiles == ["quiet"]
+        await session.set_profile("everyday")
+        assert session.profile == "quiet" and events[-1]["type"] == "notice"
+        assert store.setting("profile") == "everyday"
+        assert store.conversations(with_messages=True) == []
+    finally:
+        await session.close()
+    assert not store.has_conversation(session.conversation)
+
+
+async def test_validation_errors_do_not_echo_private_input(tmp_path):
+    config = Config(data=tmp_path, token=uuid.uuid4().hex)
+    app = create_app(config)
+    marker = "private-field-that-must-not-be-reflected"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Authorization": "Bearer " + config.token},
+    ) as client:
+        for approved in ("true", 1, marker):
+            response = await client.post("/memories", json={"text": marker, "approved": approved})
+            assert response.status_code == 422
+            assert marker not in response.text
+            assert response.headers["cache-control"] == "no-store"
+        assert (await client.get("/memories")).json() == []
+        manifest = validate_character(ROOT / "characters/ari").model_dump()
+        manifest.update(id="imported", private_field=marker)
+        for bad_voice in (False, True):
+            if bad_voice:
+                del manifest["private_field"]
+            path = bundle(tmp_path, {"character.json": json.dumps(manifest), "voice.wav": b"bad"})
+            response = await client.post(
+                "/characters/import", files={"file": ("invalid.zip", path.read_bytes())}
+            )
+            assert response.status_code == 400 and marker not in response.text
+        assert (await client.get("/conversations/missing")).status_code == 404
+    app.state.store.close()
+
+
+async def test_local_workers_have_distinct_keys_and_minimal_environments(tmp_path, monkeypatch):
+    from companion.adapters import LocalDialogue, NemoRecognition, ServerWorker
+    from companion.config import PROFILES, runtime_environment
+
+    config = Config(root=tmp_path, data=tmp_path, token=uuid.uuid4().hex)
+    monkeypatch.setenv("LVC_TOKEN", config.token)
+    monkeypatch.setenv("EXAMPLE_PRIVATE_VALUE", "private-marker")
+    assert config.token not in repr(config)
+    assert "EXAMPLE_PRIVATE_VALUE" not in runtime_environment()
+    model = config.models / PROFILES["quiet"].model
+    (config.runtime / "omlx/bin").mkdir(parents=True)
+    (config.runtime / "nemo/bin").mkdir(parents=True)
+    model.mkdir(parents=True)
+    for path in (
+        config.runtime / "omlx/bin/python",
+        config.runtime / "nemo/bin/nemo-speech",
+        config.models / "nemotron-asr.gguf",
+        model / "config.json",
+        model / "model.safetensors",
+    ):
+        path.touch()
+
+    async def skip_start(self):
+        pass
+
+    monkeypatch.setattr("companion.adapters.free_port", lambda: 1)
+    monkeypatch.setattr(ServerWorker, "start", skip_start)
+    dialogue, recognition = LocalDialogue(config), NemoRecognition(config, None)
+    try:
+        await dialogue.prepare("quiet")
+        await recognition.prepare()
+        assert len({config.token, dialogue.worker.token, recognition.worker.token}) == 3
+        for worker in (dialogue.worker, recognition.worker):
+            assert config.token not in worker.env.values()
+            assert "EXAMPLE_PRIVATE_VALUE" not in worker.env
+            assert "--api-key" not in worker.command
+            assert worker.token not in worker.command
+            assert worker.headers["Authorization"] == "Bearer " + worker.token
+    finally:
+        await dialogue.close()
+        await recognition.close()
+
+
+def test_dialogue_worker_persists_no_runtime_authentication():
+    from companion.dialogue_worker import private_settings
+
+    value = {"auth": {"api_key": "temporary", "secret_key": "admin", "enabled": True}, "port": 1}
+    assert private_settings(value) == {"auth": {"enabled": True}, "port": 1}
+    assert value["auth"]["api_key"] == "temporary"
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
@@ -45,10 +46,19 @@ def create_app(config: Config):
     app.state.store, app.state.sessions = store, active
 
     def authorized(headers):
-        return hmac.compare_digest(headers.get("authorization", ""), f"Bearer {config.token}")
+        return hmac.compare_digest(
+            headers.get("authorization", "").encode(), f"Bearer {config.token}".encode()
+        )
 
     codex_service = install_codex(app, config, store, authorized, session_lock)
     app.state.codex = codex_service
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_body(request, error):
+        # FastAPI's default validation response includes the rejected input.
+        return JSONResponse(
+            {"detail": "Check the submitted fields and try again."}, status_code=422
+        )
 
     @app.middleware("http")
     async def auth(request: Request, call_next):
@@ -57,7 +67,9 @@ def create_app(config: Config):
         # Native client does not need browser origins; reject browser-initiated requests.
         if request.headers.get("origin"):
             return JSONResponse({"detail": "Browser origins are not allowed"}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.get("/health")
     async def health():
@@ -70,10 +82,12 @@ def create_app(config: Config):
 
     @app.get("/conversations")
     async def conversations():
-        return store.conversations()
+        return store.conversations(with_messages=True)
 
     @app.get("/conversations/{identifier}")
     async def conversation(identifier: str):
+        if not store.has_conversation(identifier):
+            raise HTTPException(404, "Conversation not found")
         return store.messages(identifier)
 
     @app.delete("/conversations/{identifier}")
@@ -105,7 +119,7 @@ def create_app(config: Config):
             "version": 1,
             "conversations": [
                 {**row, "messages": store.messages(row["id"])}
-                for row in store.conversations(limit=None)
+                for row in store.conversations(limit=None, with_messages=True)
             ],
             "memories": store.memories(),
         }
@@ -262,8 +276,12 @@ def create_app(config: Config):
                     output.write(data)
             try:
                 imported = await asyncio.to_thread(import_bundle, path, config.data / "characters")
-            except (ValueError, OSError, zipfile.BadZipFile) as error:
-                raise HTTPException(400, str(error))
+            except ValidationError:
+                raise HTTPException(400, "Check the fields in character.json.") from None
+            except (OSError, zipfile.BadZipFile, RuntimeError):
+                raise HTTPException(400, "Unable to read this character archive.") from None
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from None
             return imported.model_dump()
 
     @app.websocket("/session")
@@ -310,6 +328,8 @@ def create_app(config: Config):
                     "version": 1,
                     "conversation_id": session.conversation,
                     "profile": session.profile,
+                    "available_profiles": session.available_profiles,
+                    "profile_notice": session.profile_notice,
                     "language": session.language,
                     "character_id": session.character_id,
                     "demo": config.demo,
@@ -335,7 +355,10 @@ def create_app(config: Config):
                         await session.reply(command.text, command.speak)
                     elif command.type == "start":
                         await session.start_listening(
-                            command.mode, command.capture_id, command.microphone_version
+                            command.mode,
+                            command.capture_id,
+                            command.microphone_version,
+                            command.speak,
                         )
                     elif command.type == "commit":
                         await session.request_commit(command.capture_id)
@@ -395,7 +418,7 @@ def create_app(config: Config):
                         session.reduced_motion = command.reduced_motion
                 except ValidationError:
                     await session.event("error", message="Invalid application command")
-                except (SetupRequired, ValueError, OSError) as error:
+                except (SetupRequired, ValueError) as error:
                     await session.event("error", message=str(error))
                 except Exception:  # noqa: BLE001 — isolate provider failure at the service boundary
                     await session.event(

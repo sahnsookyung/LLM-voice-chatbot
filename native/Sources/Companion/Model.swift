@@ -29,6 +29,7 @@ struct ChatMessage: Identifiable {
   @Published var messages: [ChatMessage] = []
   @Published var transcript = ""
   @Published var profile = "everyday"
+  @Published var availableProfiles = ["everyday", "quiet"]
   @Published var language = "auto"
   @Published var speechSettings = SpeechSettings()
   @Published var recognitionStatus = ""
@@ -88,13 +89,19 @@ struct ChatMessage: Identifiable {
   @Published var voiceBusy = false
   @Published var inputLevel: Float = 0
   @Published var inputStatus = ""
-  var conversationID = ""
+  @Published private(set) var conversationID = ""
+  private var historyID: String?
+  @Published var drafts: [String: String] = [:]
+  var draftKey: String {
+    isCodex ? "codex/\(codex.hostID)/\(codex.threadID)" : "local/\(conversationID)"
+  }
   let audio = AudioController()
   weak var webView: WKWebView?
   var showCharacter: (() -> Void)?
   private var process: Process?
   private var socket: URLSessionWebSocketTask?
   private var receiveTask: Task<Void, Never>?
+  private var connectionID = UUID()
   private let sender = SpeechSender()
   @Published private(set) var microphoneRequested = false
   private var microphoneRequest = UUID()
@@ -103,6 +110,7 @@ struct ChatMessage: Identifiable {
   private var releasePending = false
   private var warmAudio = Data()
   private var port = 0
+  private let transport = LocalTransport.session()
   private let token = UUID().uuidString + UUID().uuidString
   private var pressureSource: DispatchSourceMemoryPressure?
   private var shuttingDown = false
@@ -138,8 +146,8 @@ struct ChatMessage: Identifiable {
       }
     }
     sender.onFailure = { [weak self] in
-      self?.mute()
-      self?.notice = "The audio connection fell behind. Please record again."
+      // Sending mute on the same failed socket would trigger another failure.
+      self?.disconnect("Send failed. Reconnect in Settings and check history before retrying.")
     }
     audio.onPlaybackStarted = { [weak self] in
       guard let self else { return }
@@ -196,19 +204,16 @@ struct ChatMessage: Identifiable {
     let pipe = Pipe()
     p.executableURL = executable
     p.arguments = [
-      "-m", "companion", "--parent", String(ProcessInfo.processInfo.processIdentifier),
+      "-m", "companion", "--token-stdin", "--parent", String(ProcessInfo.processInfo.processIdentifier),
     ]
     if ProcessInfo.processInfo.arguments.contains("--demo") { p.arguments?.append("--demo") }
     let launchArguments = ProcessInfo.processInfo.arguments
     if let index = launchArguments.firstIndex(of: "--codex-validation-thread"), index + 1 < launchArguments.count {
       p.arguments?.append(contentsOf: ["--codex-validation-thread", launchArguments[index + 1]])
     }
-    var env = ProcessInfo.processInfo.environment
-    env["LVC_ROOT"] = root.path
-    env["LVC_TOKEN"] = token
-    env["PYTHONPATH"] = root.appendingPathComponent("backend").path
-    env["PYTHONUNBUFFERED"] = "1"
-    p.environment = env
+    p.environment = LocalTransport.environment(from: ProcessInfo.processInfo.environment, root: root)
+    let credentials = Pipe()
+    p.standardInput = credentials
     p.currentDirectoryURL = root
     p.standardOutput = pipe
     let logs = root.appendingPathComponent(".runtime/app.log")
@@ -218,14 +223,12 @@ struct ChatMessage: Identifiable {
     p.terminationHandler = { [weak self] _ in
       Task { @MainActor in
         guard let self, !self.shuttingDown else { return }
-        self.connected = false
-        self.state = "Disconnected"
-        self.audio.close()
-        self.notice =
-          "The local service stopped. Reopen the app; diagnostics are in .runtime/app.log."
+        self.disconnect("The local service stopped. Reopen the app to restart it.")
       }
     }
     do {
+      try credentials.fileHandleForWriting.write(contentsOf: Data((token + "\n").utf8))
+      try credentials.fileHandleForWriting.close()
       try p.run()
       process = p
       let data = try await Task.detached {
@@ -264,7 +267,7 @@ struct ChatMessage: Identifiable {
       req.httpBody = try JSONSerialization.data(withJSONObject: body)
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
-    let (data, response) = try await URLSession.shared.data(for: req)
+    let (data, response) = try await transport.data(for: req)
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
       let detail =
         (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
@@ -274,57 +277,104 @@ struct ChatMessage: Identifiable {
     }
     return try JSONSerialization.jsonObject(with: data)
   }
-  func connect(conversation: String? = nil) async {
+  func disconnect(_ message: String? = nil) {
+    connectionID = UUID()
+    connected = false
     receiveTask?.cancel()
+    receiveTask = nil
     sender.reset()
     socket?.cancel(with: .normalClosure, reason: nil)
+    socket = nil
     audio.stopCapture()
     audio.stopPlayback()
+    voicePreview?.stop()
+    previewGeneration = UUID()
     setAutomationActive?(false)
     microphoneRequested = false
     microphoneRequest = UUID()
     warmAudio.removeAll()
     listening = false
+    handsFree = false
+    releasePending = false
+    captureBegan = nil
+    releasedAt = nil
+    inputLevel = 0
+    transcript = ""
+    transcriptStatus = "draft"
+    recognitionStatus = ""
+    codex.apply(["type": "codex_disconnected"])
+    state = "Disconnected"
+    if let message { notice = message }
+  }
+  func reconnect() async {
+    notice = ""
+    await connect(conversation: isCodex ? nil : historyID, restoringEmptyChat: !isCodex && historyID == nil)
+  }
+  func connect(conversation: String? = nil, restoringEmptyChat: Bool = false) async {
+    disconnect()
+    let attempt = connectionID
+    state = "Connecting"
+    historyID = conversation
+    if !restoringEmptyChat { conversationID = conversation ?? "" }
+    messages = []
+    if isCodex {
+      codex = CodexPresentationState()
+      codexTasks = []
+    }
     // Wait for actual cleanup instead of assuming process teardown fits a fixed delay.
-    connected = false
+    var idle = false
     for _ in 0..<80 {
       let health = try? await request("health") as? [String: Any]
-      if health?["session_active"] as? Bool == false { break }
+      guard attempt == connectionID, !Task.isCancelled else { return }
+      if health?["session_active"] as? Bool == false { idle = true; break }
       try? await Task.sleep(for: .milliseconds(100))
+    }
+    guard attempt == connectionID, !Task.isCancelled else { return }
+    guard idle else {
+      disconnect("The local service isn’t ready. Try reconnecting in Settings.")
+      return
     }
     var components = URLComponents(string: "ws://127.0.0.1:\(port)/" + (isCodex ? "codex/session" : "session"))!
     if let conversation, !isCodex {
+      do {
+        let rows = try await request("conversations/\(conversation)") as? [[String: Any]] ?? []
+        guard attempt == connectionID, !Task.isCancelled else { return }
+        messages = rows.map {
+          ChatMessage(
+            id: $0["id"] as? String ?? UUID().uuidString, role: $0["role"] as? String ?? "user",
+            text: $0["generated"] as? String ?? "",
+            interrupted: ($0["status"] as? String) == "interrupted")
+        }
+      } catch {
+        if attempt == connectionID { disconnect("Couldn’t load the conversation. Try again in History.") }
+        return
+      }
       components.queryItems = [URLQueryItem(name: "conversation", value: conversation)]
     }
     var req = URLRequest(url: components.url!)
     req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    let ws = URLSession.shared.webSocketTask(with: req)
+    let ws = transport.webSocketTask(with: req)
     socket = ws
     ws.resume()
     receiveTask = Task { [weak self] in
       do {
         while !Task.isCancelled {
           let msg = try await ws.receive()
-          guard let self else { return }
+          guard let self, self.socket === ws, !Task.isCancelled else { return }
           switch msg {
           case .data(let data): try self.audio.accept(data)
           case .string(let text):
             if let data = text.data(using: .utf8),
               let event = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             {
-              await self.handle(event)
+              await self.handle(event, restoringEmptyChat: restoringEmptyChat)
             }
           @unknown default: break
           }
         }
       } catch {
-        guard !Task.isCancelled else { return }
-        self?.connected = false
-        self?.audio.stopCapture()
-        self?.audio.stopPlayback()
-        self?.setAutomationActive?(false)
-        self?.codex.uncertain = true
-        self?.notice = "Connection lost. Reconnect in Settings before continuing; nothing will be resubmitted automatically."
+        guard !Task.isCancelled, self?.socket === ws else { return }
+        self?.disconnect("Connection lost. Reconnect in Settings. Nothing will be resubmitted automatically.")
       }
     }
   }
@@ -349,7 +399,7 @@ struct ChatMessage: Identifiable {
     command(["type": "transcription_action", "transcription_action": action,
              "capture_id": transcriptCaptureID, "text": text])
   }
-  func handle(_ event: [String: Any]) async {
+  func handle(_ event: [String: Any], restoringEmptyChat: Bool = false) async {
     if isCodex && handleCodex(event) { return }
     let type = event["type"] as? String ?? ""
     let turn = event["turn_id"] as? String ?? ""
@@ -358,12 +408,19 @@ struct ChatMessage: Identifiable {
       connected = true
       state = "Ready"
       profile = event["profile"] as? String ?? "everyday"
+      availableProfiles = event["available_profiles"] as? [String] ?? ["everyday", "quiet"]
+      if let reason = event["profile_notice"] as? String, !reason.isEmpty { notice = reason }
       language = event["language"] as? String ?? "auto"
       microphoneVersion = (event["microphone_versions"] as? [Int])?.contains(2) == true ? 2 : 1
       if let settings = event["speech_settings"], let data = try? JSONSerialization.data(withJSONObject: settings),
          let decoded = try? JSONDecoder().decode(SpeechSettings.self, from: data) { speechSettings = decoded }
       if !isCodex && speechSettings.warm_up { command(["type": "prepare"]) }
+      let oldKey = draftKey
       conversationID = event["conversation_id"] as? String ?? ""
+      // The service prunes an empty chat on disconnect and allocates a fresh ID.
+      if restoringEmptyChat, !isCodex, oldKey != draftKey, let draft = drafts.removeValue(forKey: oldKey) {
+        drafts[draftKey] = draft
+      }
       demo = event["demo"] as? Bool ?? false
       characterID = event["character_id"] as? String ?? "ari"
       syncAvatarCapabilities()
@@ -383,6 +440,7 @@ struct ChatMessage: Identifiable {
         }
       }
       if type == "error" {
+        recognitionStatus = ""
         state = "Needs attention"
         microphoneRequested = false
         audio.stopCapture()
@@ -432,6 +490,7 @@ struct ChatMessage: Identifiable {
       transcriptStatus = event["status"] as? String ?? "draft"
       if transcriptStatus == "finalizing" { state = "Checking transcription" }
     case "turn":
+      if !isCodex { historyID = conversationID }
       transcript = ""
       transcriptStatus = "final"
       audio.beginTurn(turn)
@@ -467,11 +526,18 @@ struct ChatMessage: Identifiable {
     default: break
     }
   }
-  func sendText(_ text: String) {
-    guard canSend else { return }
+  @discardableResult
+  func sendText(_ text: String) -> Bool {
+    guard canSend, socket != nil, !text.isEmpty else { return false }
+    guard LocalTransport.fitsMessage(text) else {
+      notice = "This message is too long. Shorten it or send it in parts."
+      return false
+    }
+    if !isCodex && (microphoneRequested || listening) { mute() }
     notice = ""
     syncAvatarCapabilities()
     command(["type": "text", "text": text, "speak": speak])
+    return connected
   }
   func syncAvatarCapabilities() {
     guard connected else { return }
@@ -568,7 +634,8 @@ struct ChatMessage: Identifiable {
       if !releasePending && !isCodex { try audio.startCapture(voiceProcessing: mode == "handsfree") }
       inputStatus = isCodex ? "Connecting voice; microphone is off until ready." : audio.captureFormat
       syncAvatarCapabilities()
-      command(["type": "start", "mode": mode, "capture_id": request.uuidString, "microphone_version": microphoneVersion])
+      command(["type": "start", "mode": mode, "capture_id": request.uuidString,
+               "microphone_version": microphoneVersion, "speak": isCodex || speak])
     } catch {
       mute()
       notice = error.localizedDescription
@@ -643,19 +710,24 @@ struct ChatMessage: Identifiable {
   }
   func loadCharacter() async {
     guard port > 0, connected else { return }
+    let attempt = connectionID
+    let id = characterID
     do {
-      guard var c = try await request("characters/\(characterID)") as? [String: Any] else { return }
+      guard var c = try await request("characters/\(id)") as? [String: Any],
+        attempt == connectionID, id == characterID else { return }
       characterName = c["name"] as? String ?? "Ari"
       persona = c["persona"] as? String ?? ""
       await loadVoices()
+      guard attempt == connectionID, id == characterID else { return }
       var assets: [String: String] = [:]
       for layer in c["layers"] as? [[String: Any]] ?? [] {
         guard let name = layer["image"] as? String, assets[name] == nil else { continue }
         var components = URLComponents(string: "http://127.0.0.1:\(port)")!
-        components.path = "/characters/\(characterID)/assets/\(name)"
+        components.path = "/characters/\(id)/assets/\(name)"
         var req = URLRequest(url: components.url!)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await transport.data(for: req)
+        guard attempt == connectionID, id == characterID else { return }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
         assets[name] = "data:image/png;base64," + data.base64EncodedString()
       }
@@ -680,11 +752,12 @@ struct ChatMessage: Identifiable {
     guard !voiceBusy else { return }
     voiceBusy = true
     defer { voiceBusy = false }
+    let character = characterID
     stop()
     do {
       _ = try await request(
-        "characters/\(characterID)/voice", method: "PUT", body: ["voice_id": id])
-      voiceID = id
+        "characters/\(character)/voice", method: "PUT", body: ["voice_id": id])
+      if character == characterID { voiceID = id }
     } catch { notice = error.localizedDescription }
   }
   func previewVoice() async {
@@ -695,7 +768,7 @@ struct ChatMessage: Identifiable {
     do {
       var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(path)")!)
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-      let (data, response) = try await URLSession.shared.data(for: req)
+      let (data, response) = try await transport.data(for: req)
       guard previewGeneration == generation, !microphoneRequested else { return }
       guard (response as? HTTPURLResponse)?.statusCode == 200 else {
         throw NSError(
@@ -732,49 +805,33 @@ struct ChatMessage: Identifiable {
     } catch { notice = error.localizedDescription }
     return false
   }
-  func saveMemory(_ text: String) async {
+  func saveMemory(_ text: String, editing id: String?) async -> Bool {
     do {
-      _ = try await request("memories", method: "POST", body: ["text": text, "approved": true])
+      let path = id.map { "memories/\($0)" } ?? "memories"
+      _ = try await request(path, method: id == nil ? "POST" : "PUT", body: ["text": text, "approved": true])
       await refresh()
-    } catch { notice = error.localizedDescription }
+      return true
+    } catch { notice = error.localizedDescription; return false }
   }
-  func editMemory(_ id: String, text: String) async {
-    do {
-      _ = try await request(
-        "memories/\(id)", method: "PUT", body: ["text": text, "approved": true])
-      await refresh()
-    } catch { notice = error.localizedDescription }
-  }
-  func deleteMemory(_ id: String) async {
+  func deleteMemory(_ id: String) async -> Bool {
     do {
       _ = try await request("memories/\(id)", method: "DELETE")
       await refresh()
-    } catch { notice = error.localizedDescription }
+      return true
+    } catch { notice = error.localizedDescription; return false }
   }
   func openConversation(_ id: String?) async {
+    guard !codexValidation, !backendBusy else { return }
     if isCodex {
-      if id == nil { newCodexConversation(); return }
-      await chooseBackend("local")
-      guard !isCodex else { return }
-    }
-    mute()
-    messages = []
-    if let id {
-      do {
-        let rows = try await request("conversations/\(id)") as? [[String: Any]] ?? []
-        messages = rows.map {
-          ChatMessage(
-            id: $0["id"] as? String ?? UUID().uuidString, role: $0["role"] as? String ?? "user",
-            text: $0["generated"] as? String ?? "",
-            interrupted: ($0["status"] as? String) == "interrupted")
-        }
-      } catch { notice = error.localizedDescription }
+      await chooseBackend("local", conversation: id)
+      return
     }
     await connect(conversation: id)
   }
   func deleteConversation(_ id: String) async {
     do {
       _ = try await request("conversations/\(id)", method: "DELETE")
+      drafts.removeValue(forKey: "local/" + id)
       await refresh()
     } catch { notice = error.localizedDescription }
   }
@@ -816,7 +873,7 @@ struct ChatMessage: Identifiable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue(
           "multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        let (result, response) = try await URLSession.shared.data(for: req)
+        let (result, response) = try await transport.data(for: req)
         let object = try JSONSerialization.jsonObject(with: result) as? [String: Any]
         guard (response as? HTTPURLResponse)?.statusCode == 200, let id = object?["id"] as? String
         else {
@@ -834,12 +891,9 @@ struct ChatMessage: Identifiable {
   }
   func shutdown() {
     shuttingDown = true
-    receiveTask?.cancel()
-    sender.reset()
+    disconnect()
     audio.close()
-    voicePreview?.stop()
-    sender.reset()
-    socket?.cancel(with: .goingAway, reason: nil)
+    transport.invalidateAndCancel()
     pressureSource?.cancel()
     process?.terminate()
   }

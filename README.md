@@ -2,13 +2,26 @@
 
 A native macOS conversation companion for Apple Silicon, with English, Korean, and Japanese speech, a floating animated character, and local history. Built for a 48 GB M4 Pro Mac while leaving room for everyday apps.
 
+[Setup and build](#setup-and-build) · [Architecture](#architecture) · [Issues fixed and validation](docs/VALIDATION.md#december-14-2026-review) · [Local protocol](docs/PROTOCOL.md)
+
 **Built with Fish Audio.** Local-mode speech runs locally with **Fish Audio S2 Pro, 8-bit MLX**. The model is free for personal/non-commercial use under its [Research License](third_party/fish-audio/LICENSE.md); commercial use requires a separate Fish Audio license.
 
 Open **`build/Local Companion.app`** after setup. Click **Talk**, speak, then click **Send voice**, or hold **Control–Option–Space** to talk from any app. The microphone meter shows input level. Hands-free is explicit and stays on until muted. Escape stops a reply. The menu-bar sparkle restores the chat/character, toggles click-through, mutes, and quits.
 
 The character starts near the lower-right corner of the chat's display. Use **Show avatar / Hide avatar** in the app header, **Show desktop avatar** in the Character tab, or **Command–Shift–H** while the app is active. The menu-bar sparkle also has the toggle. Visibility survives restart; hiding pauses rendering, and showing retains the current position and look. The source `renderer/index.html` requires Vite; opening it directly is not a way to launch the app.
 
-The app starts with the microphone off. Audio capture and playback use AVAudioEngine. Talk uses direct microphone capture; hands-free enables echo cancellation. The Python service and inference workers bind only to loopback and require a per-launch token. Local mode has no browser automation, tool execution, cloud inference, or automatic memory collection. The optional Codex client uses OpenAI services and Codex’s task permissions.
+The app starts with the microphone off. Talk uses direct microphone capture. Hands-free enables echo cancellation. Turn **Speak replies** off for text responses to typed or spoken input. In Local mode, recognition, dialogue and speech run on this Mac after setup. The optional Codex client uses OpenAI services and Codex’s task permissions.
+
+## Architecture
+
+[![The macOS app connects to a local Python service. Local mode uses on-device models and SQLite. Optional Codex mode uses a shared host and OpenAI services.](docs/architecture.svg)](docs/architecture.svg)
+
+1. The [native app](native/Sources/Companion/Model.swift) starts the [Python service](backend/companion/app.py) on a temporary loopback port. A private pipe supplies its launch token. The HTTP workers each get a separate key. The [avatar renderer](renderer/src/main.ts) receives presentation events from the app.
+2. In [Local mode](backend/companion/session.py), typed text skips recognition. Talk submits the whole recording on release. Hands-free uses voice activity detection and Smart Turn to decide when to reply. If recognition fails, you can retry or review the draft before sending.
+3. The app reports how much audio actually played. If you stop a spoken reply, [history](backend/companion/store.py) marks it interrupted. The next turn uses only the clauses that finished playing. Text-only replies need no audio acknowledgment.
+4. The optional [Codex adapter](backend/companion/codex_api.py) connects to the desktop’s shared host. Task history stays in Codex. The host handles authentication and call setup, and live audio travels over WebRTC. Switching modes closes the previous session. Reconnecting never automatically resends a message.
+
+## Character and voice
 
 Use **Character → Open character studio** (or **Character → Open character studio** in the menu bar) to explore the full-body art, eight expressions, and the optional VRoid 3D model. Appearance and Framing also control the floating character. The editable VRoid model has facial expressions, finger articulation and hair springs; its likeness is still unfinished. See [asset details and limitations](docs/ARI-3D.md).
 
@@ -32,7 +45,7 @@ Local speech uses the pinned MLX Fish implementation with Ari's incremental code
 
 **Settings → Conversation backend** adds Local / Codex selection. Existing installations stay on Local. Codex mode has a separate task/history adapter, live voice controls, host-provided voices, model/reasoning controls, approval cards, and the existing playback/avatar bridge. Codex owns its history; Ari does not import those messages into the local database.
 
-The October 14 launcher failure is repaired for the pinned desktop build. Its experimental daemon flag cannot handle the desktop's plugin overrides. The launcher now uses a transparent stdio relay: desktop supplies its original startup configuration and protocol messages, the bundled Codex host listens on a private Unix socket, and Ari connects directly to that same host. The global CLI and application bundle remain unchanged. Ordinary desktop launch still works normally.
+The launcher uses a transparent stdio relay. Desktop supplies its original startup configuration and protocol messages, the bundled Codex host listens on a private Unix socket, and Ari connects directly to that same host. The global CLI and application bundle remain unchanged. The desktop with bundled host `0.177.4` passed [isolated attachment and restart checks](docs/VALIDATION.md#december-14-2026-review).
 
 **This is not a verified Codex voice release yet.** ChatGPT-authenticated WebRTC signaling succeeded without an API key; Ari now uses that desktop-supported host path. Bidirectional local WebRTC audio tests pass. End-to-end human voice, desktop voice-history continuation, and Computer Use still need live acceptance. The updated October 15 desktop relay also passed its isolated bootstrap/restart checks. See [validation evidence](docs/VALIDATION.md#chatgpt-authenticated-webrtc--october-15-2026).
 
@@ -103,7 +116,9 @@ swiftc -parse-as-library native/Sources/Companion/Audio.swift native/Sources/Com
 CLANG_MODULE_CACHE_PATH="$PWD/.cache/clang" swift scripts/check_renderer.swift "$PWD/build/Local Companion.app/Contents/Resources/renderer/index.html"
 ```
 
-If setup fails during a network interruption, rerun the model download command; completed files and partial transfers are reused. No model is downloaded silently during a conversation. Missing components produce a visible setup message. First use includes cold model loading and is much slower than subsequent turns.
+If setup fails during a network interruption, rerun the model download command. Completed files and partial transfers are reused. No model is downloaded silently during a conversation. First use includes cold model loading and is much slower than subsequent turns.
+
+If Everyday (9B) is missing and Quiet (4B) is installed, the app uses Quiet for that session and keeps your saved preference. To install only Everyday, run `.venv/bin/python scripts/download_models.py everyday` and reopen the app. The app never switches from Quiet to the larger model automatically.
 
 ## What is implemented
 

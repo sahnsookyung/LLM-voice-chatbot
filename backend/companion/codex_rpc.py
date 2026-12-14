@@ -135,7 +135,10 @@ class CodexRPC:
                     if future is not None and not future.done():
                         if "error" in message:
                             # Provider error bodies may contain prompts or credentials.
-                            code = message["error"].get("code", "unknown")
+                            error = message["error"]
+                            code = error.get("code") if isinstance(error, dict) else None
+                            if type(code) is not int:
+                                code = "unknown"
                             future.set_exception(
                                 CodexError(f"Codex rejected the request (code {code}).")
                             )

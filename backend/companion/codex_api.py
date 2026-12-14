@@ -265,7 +265,9 @@ def install_codex(app, config, store, authorized, session_lock):
                             await session.event("character", character_id=command.character_id)
                         else:
                             raise ValueError("This local speech command is not used in Codex mode.")
-                    except (CodexError, ValueError, ValidationError) as error:
+                    except ValidationError:
+                        await session.event("error", message="Invalid application command")
+                    except (CodexError, ValueError) as error:
                         await session.event("error", message=str(error))
             except WebSocketDisconnect:
                 pass

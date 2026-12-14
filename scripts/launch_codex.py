@@ -26,6 +26,7 @@ from companion.codex_host_lifecycle import restart_idle_host
 from companion.codex_rpc import CodexError
 from companion.codex_security import validate_socket_directory
 from companion.codex_validation import validation_thread
+from companion.config import runtime_environment
 
 
 async def running_client(name):
@@ -156,9 +157,7 @@ async def main():
     fingerprint = await desktop_fingerprint()
     if blocked := launcher_blocker(fingerprint):
         raise SystemExit(blocked + " No process was started or stopped.")
-    names = (
-        ("ChatGPT", "Codex", "Companion") if args.validation_thread else ("ChatGPT", "Codex")
-    )
+    names = ("ChatGPT", "Codex", "Companion") if args.validation_thread else ("ChatGPT", "Codex")
     if await require_clients_closed(names, wait=args.wait_for_clients):
         # An update or manual reopening during the wait must not bypass preflight.
         if blocked := launcher_blocker(await desktop_fingerprint()):
@@ -167,11 +166,11 @@ async def main():
     relay_path = prepare_bridge()
     if args.restart_idle_host:
         await restart_idle_host(bridge_directory())
-    env = os.environ.copy()
+    env = runtime_environment()
+    if "CODEX_HOME" in os.environ:
+        env["CODEX_HOME"] = os.environ["CODEX_HOME"]
     env["CODEX_CLI_PATH"] = str(relay_path)
     env["CODEX_APP_SERVER_FORCE_CLI"] = "1"
-    env.pop("CODEX_APP_SERVER_USE_LOCAL_DAEMON", None)
-    env.pop("CODEX_APP_SERVER_WS_URL", None)
     await asyncio.create_subprocess_exec(
         str(DESKTOP / "Contents/MacOS/ChatGPT"),
         env=env,

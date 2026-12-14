@@ -48,7 +48,7 @@ export class BuiltinAvatar {
     next.decode().then(()=>{
       if(!this.active||generation!==this.generation)return;
       this.image.replaceWith(next);this.image=next;this.imagePath=path;
-      this.image.hidden=this.mode==='model';
+      this.image.hidden=!!this.model;
       if(!this.controller.reduced && this.mode==='illustration')next.animate([{opacity:.3},{opacity:1}],{duration:220});
     }).catch(()=>{if(this.active&&generation===this.generation){this.requestedPath='';this.error('Ari’s illustration could not load. The previous image is retained; check the file and try Reload artwork.');}});
   }

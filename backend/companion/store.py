@@ -47,8 +47,11 @@ class Store:
         self.db.commit()
         return identifier
 
-    def conversations(self, limit=200):
-        sql = "SELECT * FROM conversations ORDER BY created DESC"
+    def conversations(self, limit=200, *, with_messages=False):
+        sql = "SELECT * FROM conversations"
+        if with_messages:
+            sql += " WHERE EXISTS (SELECT 1 FROM messages WHERE conversation_id=conversations.id)"
+        sql += " ORDER BY created DESC"
         if limit is not None:
             return [dict(r) for r in self.db.execute(sql + " LIMIT ?", (limit,))]
         return [dict(r) for r in self.db.execute(sql)]
@@ -96,6 +99,13 @@ class Store:
         )
         self.db.commit()
 
+    def interrupt_pending(self, identifier: str):
+        self.db.execute(
+            "UPDATE messages SET status='interrupted' WHERE id=? AND status='generating'",
+            (identifier,),
+        )
+        self.db.commit()
+
     def context(self, conversation: str):
         result = []
         interrupted = False
@@ -115,6 +125,14 @@ class Store:
 
     def delete_conversation(self, identifier: str):
         self.db.execute("DELETE FROM conversations WHERE id=?", (identifier,))
+        self.db.commit()
+
+    def delete_empty_conversation(self, identifier: str):
+        self.db.execute(
+            "DELETE FROM conversations WHERE id=? "
+            "AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id=conversations.id)",
+            (identifier,),
+        )
         self.db.commit()
 
     def memories(self):

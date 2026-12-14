@@ -25,6 +25,18 @@ def test_only_desktop_main_server_is_relayed():
     assert not bridge.is_desktop_server(args + ["daemon", "version"])
     assert not bridge.is_desktop_server(args + ["--listen", "stdio://"])
     assert not bridge.is_desktop_server(args + ["-c"])
+    current = [
+        "-c",
+        "features.code_mode_host=true",
+        "app-server",
+        "--analytics-default-enabled",
+        "-c",
+        bridge.APP_TOOLS_KEY + "=true",
+    ]
+    assert bridge.is_desktop_server(current)
+    assert not bridge.is_desktop_server(current[2:])
+    assert not bridge.is_desktop_server(current + ["--listen", "stdio://"])
+    assert not bridge.is_desktop_server(current + ["-c", "unknown=true"])
 
 
 def test_runtime_environment_preserved_without_recursive_cli_or_websocket_override():
@@ -149,8 +161,11 @@ async def test_incomplete_frame_closes_connection_without_sending_partial_comman
     assert ws.closed and ws.sent.empty()
 
 
+@pytest.mark.parametrize("helper", [False, True])
 @pytest.mark.parametrize("failure", [None, "parent", "script", "identity", "initialized", "peer"])
-async def test_desktop_relay_evidence_requires_live_parent_script_and_socket(monkeypatch, failure):
+async def test_desktop_relay_evidence_requires_live_parent_script_and_socket(
+    monkeypatch, failure, helper
+):
     from types import SimpleNamespace
 
     from companion import codex_compat as compat
@@ -164,6 +179,8 @@ async def test_desktop_relay_evidence_requires_live_parent_script_and_socket(mon
         "desktop_created": 300,
         "initialized": failure != "initialized",
     }
+    if helper:
+        state.update(helper_pid=25, helper_created=250)
     output = "p10\nccodex\nf3\nd0x123\nn/test.sock\nf4\nd0x456\nn->0x789\np20\ncPython\nf5\nd0x789\nn->0x456"
     if failure == "peer":
         output = output.replace("n->0x456", "n->0x999")
@@ -177,8 +194,8 @@ async def test_desktop_relay_evidence_requires_live_parent_script_and_socket(mon
     monkeypatch.setattr(
         compat.psutil,
         "Process",
-        lambda _: SimpleNamespace(
-            ppid=lambda: 99 if failure == "parent" else 30,
+        lambda pid: SimpleNamespace(
+            ppid=lambda: 25 if pid == 20 and helper else (99 if failure == "parent" else 30),
             cmdline=lambda: [
                 "python",
                 "wrong" if failure == "script" else str(compat.BRIDGE_SCRIPT),
@@ -186,6 +203,9 @@ async def test_desktop_relay_evidence_requires_live_parent_script_and_socket(mon
         ),
     )
     assert await compat.desktop_socket_evidence("/test.sock", 10) is (failure is None)
+    if helper and not failure:
+        monkeypatch.setattr(compat, "process_matches", lambda pid, *args: pid != 25)
+        assert not await compat.desktop_socket_evidence("/test.sock", 10)
 
 
 @pytest.mark.parametrize("case", ["idle", "active", "unknown", "queued", "background", "page"])

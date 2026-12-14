@@ -81,8 +81,8 @@ def main():
             model = load_model(sys.argv[1])
             mx.set_cache_limit(256 * 1024 * 1024)
             reference_tokens = install_fish_hooks(model, cancelled)
-        except Exception:  # noqa: BLE001 — isolate provider failure at the service boundary
-            traceback.print_exc()
+        except Exception as error:  # noqa: BLE001 — avoid logging model inputs
+            print(f"Fish startup failed: {type(error).__name__}", file=sys.stderr)
             emit(
                 {
                     "type": "error",

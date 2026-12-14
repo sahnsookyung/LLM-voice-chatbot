@@ -30,6 +30,7 @@ class SampleBuffer:
 class CaptureSession:
     def init_capture(self):
         self.capture_id = None
+        self.speak_reply = True
         self.microphone_version = 1
         self.capture_sequence = self.capture_offset = 0
         self.audio_queue = asyncio.Queue(maxsize=1000)
@@ -52,7 +53,7 @@ class CaptureSession:
                 "transcript", capture_id=self.capture_id, text=text, final=False, status="draft"
             )
 
-    async def prepare(self, force=False):
+    async def prepare(self, force=False, *, during_capture=False):
         if self.config.demo or (not self.settings.warm_up and not force):
             return
         if self.prepare_task and not self.prepare_task.done():
@@ -65,10 +66,12 @@ class CaptureSession:
                         "draft_recognition",
                         lambda: self.recognizer.prepare(self.settings.context_ms),
                     ),
-                    ("final_recognition", self.final_recognizer.prepare),
-                    ("speech", self.speech.prepare),
+                    ("final_recognition", lambda: self.final_recognizer.prepare()),
+                    ("speech", lambda: self.speech.prepare()),
                     ("dialogue", lambda: self.dialogue.prepare(self.profile)),
                 ):
+                    if during_capture and name != "final_recognition":
+                        continue
                     if name == "final_recognition" and self.settings.recognition_mode == "fast":
                         continue
                     await self.event("preparation", worker=name, ready=False)
@@ -79,6 +82,7 @@ class CaptureSession:
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 — contain provider failures without private text
+                await self.event("preparation", worker=name, ready=False, cancelled=True)
                 await self.event(
                     "notice",
                     message="A speech worker is not ready. Check setup or retry preparation.",
@@ -93,11 +97,12 @@ class CaptureSession:
             await self.event("preparation", worker="", ready=False, cancelled=True)
         self.prepare_task = None
 
-    async def start_listening(self, mode, capture_id=None, microphone_version=1):
+    async def start_listening(self, mode, capture_id=None, microphone_version=1, speak=True):
         await self.stop("interrupted")
         await self.mute(notify=False)
         await self.cancel_preparation()
         self.capture_id = str(capture_id or uuid.uuid4())
+        self.speak_reply = speak
         self.microphone_version = microphone_version
         self.capture_sequence = self.capture_offset = 0
         self.mode, self.listening, self.accepting_audio = mode, True, True
@@ -126,6 +131,9 @@ class CaptureSession:
                     ready=True,
                     capture_id=self.capture_id,
                 )
+                # Talk can interrupt startup before the accurate worker is ready.
+                # Warm it while the user speaks, outside the finalization budget.
+                await self.prepare(during_capture=True)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 — contain provider failures without private text
@@ -193,20 +201,21 @@ class CaptureSession:
                         await self.feed_recognition(pcm)
                     else:
                         self.pre_roll.append(pcm)
-                    if complete and self.mode == "handsfree":
-                        await self.commit()
-                    elif self.utterance_samples >= 16000 * 60:
+                    if self.utterance_samples >= 16000 * 60:
+                        # A release may already be waiting on queue.join(). Let this
+                        # frame finish before finalizing, and never submit it twice.
                         self.accepting_audio = False
+                        self.discard_queued_audio()
                         await self.event(
                             "listening", enabled=False, mode=self.mode, capture_id=self.capture_id
                         )
-                        await self.commit()
-                        if self.final_task and self.final_task is not asyncio.current_task():
-                            await self.final_task
-                        await self.mute()
                         await self.event(
                             "notice", message="The 60-second recording limit was reached."
                         )
+                        await self.request_commit()
+                        return
+                    if complete and self.mode == "handsfree":
+                        await self.commit()
                 finally:
                     self.audio_queue.task_done()
         except asyncio.CancelledError:
@@ -293,7 +302,7 @@ class CaptureSession:
                 "transcript", capture_id=identifier, status="final", text=text, final=True
             )
             if text:
-                await self.reply(text, speak=True)
+                await self.reply(text, speak=self.speak_reply)
             else:
                 await self.event(
                     "notice",
@@ -318,7 +327,7 @@ class CaptureSession:
                 )
         finally:
             pcm = None
-            if self.mode == "ptt" and identifier == self.capture_id:
+            if (self.mode == "ptt" or not self.accepting_audio) and identifier == self.capture_id:
                 await self.mute(preserve_failure=True)
 
     async def transcription_action(self, action, capture_id=None, text=""):
@@ -334,7 +343,7 @@ class CaptureSession:
                 text=text if action == "edit" else draft,
                 final=True,
             )
-            await self.reply(text if action == "edit" else draft)
+            await self.reply(text if action == "edit" else draft, speak=self.speak_reply)
             return
         if self.final_task and not self.final_task.done():
             return
@@ -356,7 +365,7 @@ class CaptureSession:
                 await self.event(
                     "transcript", capture_id=identifier, status="final", text=result, final=True
                 )
-                await self.reply(result)
+                await self.reply(result, speak=self.speak_reply)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 — contain provider failures without private text
@@ -373,6 +382,12 @@ class CaptureSession:
             self.final_task = None
         self.failed_recording = None
 
+    def discard_queued_audio(self):
+        while not self.audio_queue.empty():
+            self.audio_queue.get_nowait()
+            self.audio_queue.task_done()
+        self.queued_capture_bytes = 0
+
     async def mute(self, notify=True, preserve_failure=False):
         self.listening = False
         self.accepting_audio = False
@@ -387,10 +402,7 @@ class CaptureSession:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         self.start_task = self.audio_task = None
-        while not self.audio_queue.empty():
-            self.audio_queue.get_nowait()
-            self.audio_queue.task_done()
-        self.queued_capture_bytes = 0
+        self.discard_queued_audio()
         await self.recognizer.disconnect()
         if self.detector:
             await self.detector.close()

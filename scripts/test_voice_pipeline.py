@@ -2,17 +2,18 @@
 """Two real hands-free turns from the included synthetic reference. No microphone."""
 
 import asyncio
-import audioop
 import json
 import time
 import wave
 from pathlib import Path
 
+import numpy as np
 from companion.adapters import LocalDialogue, LocalSpeech
 from companion.config import Config
 from companion.protocol import decode_audio
 from companion.session import Session
 from companion.store import Store
+from scipy.signal import resample_poly
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,7 +23,8 @@ async def main():
         pcm = source.readframes(source.getnframes())
         rate = source.getframerate()
     if rate != 16000:
-        pcm, _ = audioop.ratecv(pcm, 2, 1, rate, 16000, None)
+        samples = resample_poly(np.frombuffer(pcm, dtype="<i2").astype(np.float32), 16000, rate)
+        pcm = samples.round().clip(-32768, 32767).astype("<i2").tobytes()
     data = ROOT / ".runtime/pipeline-test"
     config = Config(root=ROOT, data=data, token="pipeline-" + ("x" * 64))
     store = Store(data / "history.sqlite")
@@ -51,8 +53,14 @@ async def main():
     playback = asyncio.create_task(player())
     results = []
     try:
+        # Match the app's default warm-up before timing the synthetic conversation.
+        await session.prepare(force=True)
+        await session.prepare_task
+        if any(e.get("cancelled") for e in events):
+            raise RuntimeError("Local model preparation failed. Check setup diagnostics.")
         await session.start_listening("handsfree")
         for index in range(2):
+            previous = session.task
             events.clear()
             first_audio.clear()
             start = time.monotonic()
@@ -69,11 +77,11 @@ async def main():
             # A sentence-boundary pause can legitimately start an earlier reply,
             # then interrupt it when the reference continues. Await the final turn.
             async with asyncio.timeout(90):
-                while not session.task:
-                    if any(e["type"] == "error" for e in events):
+                while session.task is None or session.task is previous:
+                    if any(e["type"] == "error" or e.get("status") == "failed" for e in events):
                         break
                     await asyncio.sleep(0.05)
-                if session.task:
+                if session.task and session.task is not previous:
                     await session.task
             latest_audio = first_audio.get(session.turn_id)
             last_turn = next((e for e in reversed(events) if e["type"] == "turn"), None)
@@ -86,7 +94,8 @@ async def main():
                 else None,
                 "speech_end_to_first_pcm_s": latest_audio - speech_end if latest_audio else None,
                 "elapsed_s": time.monotonic() - start,
-                "errors": [e["message"] for e in events if e["type"] == "error"],
+                "errors": [e["message"] for e in events if e["type"] == "error"]
+                + ["Final recognition failed" for e in events if e.get("status") == "failed"],
             }
             results.append(row)
             print(json.dumps(row), flush=True)

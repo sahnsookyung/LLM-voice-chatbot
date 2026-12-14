@@ -248,9 +248,7 @@ async def test_launcher_quit_warning_identifies_app_and_pid_without_starting_any
         assert "process can be named ChatGPT" in message
 
 
-@pytest.mark.parametrize(
-    "outcome", ["closed", "timeout", "cancelled", "inspection_denied"]
-)
+@pytest.mark.parametrize("outcome", ["closed", "timeout", "cancelled", "inspection_denied"])
 async def test_launcher_wait_is_bounded_and_requires_every_client_to_close(
     launcher, monkeypatch, capsys, outcome
 ):
@@ -404,6 +402,10 @@ async def test_probe_distinguishes_restricted_inspection_from_missing_host(monke
     "desktop_hash,schema_hash",
     [
         (
+            "5263f5ab0f2f08a8648e47b3b80adeada62d7718b75d894d4cca9b9044e5e86e",
+            "7ede81fb62ca46db51d0af3205f107f58dc9629c0dd2d19df14d07001c3d2ea2",
+        ),
+        (
             "75e397e2280dde93b70a85aa926f4282c728eacc84dfeb15ba7fb6ddd84628af",
             "59c1c2f4c78bf368f38d7ae8372d6d9da94b92c0c56ddf4e32278f4ed5cd803e",
         ),
@@ -461,14 +463,19 @@ async def test_launcher_preserves_desktop_configuration_path_and_waits_for_attac
     monkeypatch.setattr(launcher.asyncio, "sleep", no_delay)
     monkeypatch.setattr(launcher, "probe", ready)
     monkeypatch.setattr(launcher, "command_output", output)
-    monkeypatch.setenv("DESKTOP_SETTING", "preserve")
+    # Preserve the actual desktop configuration path without forwarding
+    # arbitrary shell settings or credentials into the shared task process.
+    monkeypatch.setenv("CODEX_HOME", "/private/test-home")
+    monkeypatch.setenv("UNRELATED_SHELL_VALUE", "private-marker")
+    monkeypatch.setenv("LVC_TOKEN", "private-marker")
     monkeypatch.setenv("CODEX_APP_SERVER_WS_URL", "not-this-route")
     monkeypatch.setenv("CODEX_APP_SERVER_USE_LOCAL_DAEMON", "1")
     await launcher.main()
     assert len(launcher.commands) == 2
     desktop, settings = launcher.commands[0]
     assert desktop == (str(launcher.DESKTOP / "Contents/MacOS/ChatGPT"),)
-    assert settings["env"]["DESKTOP_SETTING"] == "preserve"
+    assert settings["env"]["CODEX_HOME"] == "/private/test-home"
+    assert "private-marker" not in settings["env"].values()
     assert settings["env"]["CODEX_CLI_PATH"] == "/private/test-relay"
     assert "CODEX_APP_SERVER_WS_URL" not in settings["env"]
     assert "CODEX_APP_SERVER_USE_LOCAL_DAEMON" not in settings["env"]

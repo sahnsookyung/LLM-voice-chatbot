@@ -3,10 +3,9 @@
 import asyncio
 import base64
 import json
-import os
 
 from .adapters import SetupRequired, stop_process
-from .config import model_ready
+from .config import model_ready, runtime_environment
 
 MODEL = "Qwen3-ASR-1.7B-8bit"
 REVISION = "a8379a2e2f9e313c9292cdf1af4055ab56d50d55"
@@ -45,7 +44,7 @@ class FinalRecognition:
                 start_new_session=True,
                 limit=2**20,
                 env={
-                    **os.environ,
+                    **runtime_environment(),
                     "PYTHONPATH": str(self.config.root / "backend"),
                     "HF_HUB_OFFLINE": "1",
                     "TRANSFORMERS_OFFLINE": "1",

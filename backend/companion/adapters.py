@@ -2,15 +2,15 @@ import asyncio
 import base64
 import json
 import os
+import secrets
 import signal
 import socket
-from pathlib import Path
 
 import httpx
 import numpy as np
 import websockets
 
-from .config import PROFILES, model_ready
+from .config import PROFILES, model_ready, runtime_environment
 from .text import speech_language
 
 
@@ -37,8 +37,10 @@ async def stop_process(process):
 
 
 class ServerWorker:
-    def __init__(self, command, env, ready_path="/health"):
-        self.command, self.env, self.ready_path = command, env, ready_path
+    def __init__(self, command, env, *, key_variable, log_path):
+        self.command, self.env, self.log_path = command, env, log_path
+        self.key_variable = key_variable
+        self.token = secrets.token_urlsafe(32)
         self.process = None
         self.port = free_port()
         self.lock = asyncio.Lock()
@@ -47,17 +49,25 @@ class ServerWorker:
     def url(self):
         return f"http://127.0.0.1:{self.port}"
 
+    @property
+    def headers(self):
+        return {"Authorization": f"Bearer {self.token}"}
+
     async def start(self):
         async with self.lock:
             if self.process and self.process.returncode is None:
                 return
             command = [part.replace("{port}", str(self.port)) for part in self.command]
-            log_path = Path(self.env.get("LVC_WORKER_LOG", "/tmp/lvc-worker.log"))
+            log_path = self.log_path
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("ab") as log:  # noqa: ASYNC230 — one descriptor at worker startup
+            with log_path.open("ab") as log:
                 log_path.chmod(0o600)
                 self.process = await asyncio.create_subprocess_exec(
-                    *command, env=self.env, stdout=log, stderr=log, start_new_session=True
+                    *command,
+                    env={**self.env, self.key_variable: self.token},
+                    stdout=log,
+                    stderr=log,
+                    start_new_session=True,
                 )
             try:
                 async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
@@ -67,13 +77,7 @@ class ServerWorker:
                                 "An inference worker exited. Run scripts/doctor.py for setup diagnostics."
                             )
                         try:
-                            response = await client.get(
-                                self.url + self.ready_path,
-                                headers={
-                                    "Authorization": "Bearer "
-                                    + self.env.get("LVC_WORKER_TOKEN", "")
-                                },
-                            )
+                            response = await client.get(self.url + "/health", headers=self.headers)
                             if response.status_code == 200:
                                 return
                         except httpx.HTTPError:
@@ -105,21 +109,19 @@ class LocalDialogue:
             await self.worker.start()
             return
         await self.unload()
-        executable = self.config.runtime / "omlx/bin/omlx"
+        executable = self.config.runtime / "omlx/bin/python"
         model = self.config.models / PROFILES[profile].model
         if not executable.is_file() or not model_ready(model):
             raise SetupRequired("Dialogue models are not installed. Run scripts/setup.sh --models.")
         env = {
-            **os.environ,
-            "OMLX_API_KEY": self.config.token,
+            **runtime_environment(),
+            "PYTHONPATH": str(self.config.root / "backend"),
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "OMLX_CACHE_ENABLED": "1",
             "OMLX_HOT_CACHE_ONLY": "1",
             "OMLX_HOT_CACHE_WRITE_THROUGH": "0",
             "OMLX_GDN_SNAPSHOT_STORAGE": "embedded",
-            "LVC_WORKER_TOKEN": self.config.token,
-            "LVC_WORKER_LOG": str(self.config.data / "dialogue.log"),
         }
         # Discover only the selected model; never load the voice model or an HF cache model.
         discovery = self.config.data / "dialogue-models"
@@ -130,6 +132,8 @@ class LocalDialogue:
         (discovery / model.name).symlink_to(model, target_is_directory=True)
         command = [
             str(executable),
+            "-m",
+            "companion.dialogue_worker",
             "serve",
             "--model-dir",
             str(discovery),
@@ -154,7 +158,9 @@ class LocalDialogue:
         ]
         if os.environ.get("LVC_DISABLE_PREFIX_CACHE") == "1":
             command.append("--no-cache")
-        self.worker = ServerWorker(command, env)
+        self.worker = ServerWorker(
+            command, env, key_variable="OMLX_API_KEY", log_path=self.config.data / "dialogue.log"
+        )
         self.profile = profile
         await self.worker.start()
 
@@ -197,7 +203,7 @@ class LocalDialogue:
         while True:
             response = await self.client.post(
                 self.worker.url + "/tokenize",
-                headers=self.headers,
+                headers=self.worker.headers,
                 json={
                     "model": PROFILES[profile].model,
                     "messages": messages,
@@ -234,7 +240,10 @@ class LocalDialogue:
             "chat_template_kwargs": {"enable_thinking": False},
         }
         async with self.client.stream(
-            "POST", self.worker.url + "/v1/chat/completions", headers=self.headers, json=payload
+            "POST",
+            self.worker.url + "/v1/chat/completions",
+            headers=self.worker.headers,
+            json=payload,
         ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
@@ -246,10 +255,6 @@ class LocalDialogue:
                 choices = data.get("choices", [])
                 if choices and (text := choices[0].get("delta", {}).get("content")):
                     yield text
-
-    @property
-    def headers(self):
-        return {"Authorization": f"Bearer {self.config.token}"}
 
     def invalidate_cache(self):
         # A reply may have been fully generated/cached but only partly heard.
@@ -290,7 +295,7 @@ class LocalSpeech:
                 "Fish Audio S2 Pro or its speech runtime is missing. Run scripts/setup.sh --models."
             )
         env = {
-            **os.environ,
+            **runtime_environment(),
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "PYTHONPATH": str(self.config.root / "backend"),
@@ -442,8 +447,6 @@ class NemoRecognition:
                     "{port}",
                     "--threads",
                     "2",
-                    "--api-key",
-                    self.config.token,
                     "--device",
                     "cpu",
                     "--no-ui",
@@ -451,11 +454,9 @@ class NemoRecognition:
                     "--asr.batching.state_arena_slots=1",
                     f"--asr.streaming.rnnt_right_context={ {160: 1, 320: 3, 560: 6}[context_ms] }",
                 ],
-                {
-                    **os.environ,
-                    "LVC_WORKER_TOKEN": self.config.token,
-                    "LVC_WORKER_LOG": str(self.config.data / "recognition.log"),
-                },
+                runtime_environment(),
+                key_variable="NEMO_SPEECH_HTTP_API_KEY",
+                log_path=self.config.data / "recognition.log",
             )
         await self.worker.start()
 
@@ -466,10 +467,11 @@ class NemoRecognition:
         await self.prepare(context_ms)
         self.socket = await websockets.connect(
             self.worker.url.replace("http:", "ws:") + "/v1/audio/transcriptions/realtime",
-            additional_headers={"Authorization": f"Bearer {self.config.token}"},
+            additional_headers=self.worker.headers,
+            proxy=None,
             max_size=2**20,
         )
-        await self.socket.recv()
+        await asyncio.wait_for(self.socket.recv(), 10)
         codes = {"english": "en-US", "korean": "ko-KR", "japanese": "ja-JP", "auto": "auto"}
         await self.socket.send(
             json.dumps(

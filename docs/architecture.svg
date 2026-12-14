@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="966" viewBox="0 0 1080 966"
+     role="img" aria-labelledby="title description">
+  <title id="title">How Local Voice Companion handles a turn</title>
+  <desc id="description">
+    The macOS app exchanges text, microphone audio, replies and playback acknowledgments
+    with an authenticated Python service on the same Mac. One session runs at a time.
+    Local voice goes through Nemotron and optionally Qwen3-ASR. Typed text goes straight
+    to Qwen3.5. Fish Audio can speak the reply. SQLite stores local history and approved
+    memories. The optional Codex adapter connects to the same host as Codex desktop.
+    Task traffic and live WebRTC voice use OpenAI services. Codex owns its task history.
+  </desc>
+  <defs>
+    <style>
+      text { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 18px; fill: #345253 }
+      .title { font-family: Georgia, serif; font-size: 37px; fill: #163e3c }
+      .heading { font-size: 23px; font-weight: bold; fill: #153d3c }
+      .label { font-size: 15px; letter-spacing: 1.6px; font-weight: bold; fill: #2b665e }
+      .note { font-size: 16px; fill: #38635f }
+      .route { font-family: Menlo, Consolas, monospace; font-size: 16px }
+      .light { fill: #ffffff }
+      .purple { fill: #5c468c }
+      .wire { fill: none; stroke: #33756b; stroke-width: 2.3; stroke-linejoin: round }
+      .link { fill: none; stroke: #7357a9; stroke-width: 2.3; stroke-linejoin: round }
+    </style>
+    <marker id="teal" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto-start-reverse">
+      <path d="M0 0 6 3 0 6Z" fill="#33756b"/>
+    </marker>
+    <marker id="violet" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto-start-reverse">
+      <path d="M0 0 6 3 0 6Z" fill="#7357a9"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="966" fill="#fcfbf8"/>
+  <text x="36" y="56" class="title">How a conversation works</text>
+  <text x="1044" y="52" text-anchor="end" class="label">LOCAL VOICE COMPANION</text>
+
+  <!-- The native app owns input, playback and presentation for both modes. -->
+  <rect x="36" y="86" width="1008" height="112" rx="14" fill="#e5efeb"/>
+  <path d="M367 106V178 M693 106V178" stroke="#b0c9c1" fill="none"/>
+  <g text-anchor="middle">
+    <text x="202" y="120" class="heading">Input</text>
+    <text x="202" y="149">Keyboard or microphone</text>
+    <text x="202" y="174">Talk or Hands-free</text>
+    <text x="530" y="120" class="heading">macOS app</text>
+    <text x="530" y="149">SwiftUI and AppKit</text>
+    <text x="530" y="174">AVAudioEngine playback</text>
+    <text x="868" y="120" class="heading">Reply and avatar</text>
+    <text x="868" y="149">Chat, speech and gestures</text>
+    <text x="868" y="174">WebKit illustration, VRM or Pixi</text>
+  </g>
+  <path class="wire" d="M72 198V253" marker-end="url(#teal)"/>
+  <path class="wire" d="M400 198V253" marker-end="url(#teal)"/>
+  <path class="wire" d="M728 256V201" marker-end="url(#teal)"/>
+  <text x="88" y="232" class="note">Text or 16 kHz microphone audio</text>
+  <text x="416" y="232" class="note">Played samples and controls</text>
+  <text x="744" y="232" class="note">Text, cues and 24 kHz audio</text>
+
+  <rect x="36" y="256" width="1008" height="86" rx="14" fill="#1b4946"/>
+  <text x="62" y="293" class="heading light">Python service on this Mac</text>
+  <text x="62" y="320" class="light">Authenticated HTTP and WebSocket connections on loopback</text>
+  <text x="1018" y="293" text-anchor="end" class="label light">ONE ACTIVE SESSION</text>
+  <text x="1018" y="320" text-anchor="end" class="light">Local or Codex</text>
+  <path class="wire" d="M172 346V395" marker-start="url(#teal)" marker-end="url(#teal)"/>
+  <text x="190" y="376" class="route">/session</text>
+  <path class="link" d="M704 346V395" marker-start="url(#violet)" marker-end="url(#violet)"/>
+  <text x="722" y="376" class="route purple">/codex/session</text>
+
+  <!-- Local inference. The return line carries reply events and optional audio. -->
+  <rect x="36" y="398" width="533" height="538" rx="16" fill="#e5f2ec"/>
+  <text x="60" y="438" class="heading">Local</text>
+  <text x="545" y="437" text-anchor="end" class="label">OFFLINE AFTER SETUP</text>
+  <rect x="60" y="462" width="453" height="93" rx="10" fill="#fff"/>
+  <text x="80" y="492" class="heading">Recognize speech</text>
+  <text x="80" y="519">Nemotron streams a draft. Accurate mode</text>
+  <text x="80" y="542">checks the recording with Qwen3-ASR.</text>
+  <path class="wire" d="M86 555V590" marker-end="url(#teal)"/>
+  <text x="103" y="580" class="note">Transcript or typed message</text>
+  <rect x="60" y="593" width="453" height="101" rx="10" fill="#fff"/>
+  <text x="80" y="625" class="heading">Generate a reply</text>
+  <text x="80" y="653">oMLX runs Qwen3.5 with the character,</text>
+  <text x="80" y="678">approved memories and prior dialogue.</text>
+  <path class="wire" d="M86 694V729" marker-end="url(#teal)"/>
+  <text x="103" y="719" class="note">If Speak replies is on</text>
+  <rect x="60" y="732" width="453" height="83" rx="10" fill="#fff"/>
+  <text x="80" y="764" class="heading">Synthesize speech</text>
+  <text x="80" y="793">Fish Audio S2 Pro streams audio in packets.</text>
+  <path class="wire" d="M513 775H540V463" marker-end="url(#teal)"/>
+  <path class="wire" d="M513 639H540"/>
+  <circle cx="540" cy="639" r="4" fill="#33756b"/>
+  <path d="M60 839H545" stroke="#adcac0"/>
+  <text x="60" y="865" class="label">SQLITE · HISTORY AND APPROVED MEMORIES</text>
+  <text x="60" y="892">When speech is on, only fully played clauses</text>
+  <text x="60" y="916">enter the next turn’s context.</text>
+
+  <!-- Shared host and media are separate connections. Only this lane goes online. -->
+  <rect x="593" y="398" width="451" height="538" rx="16" fill="#f0edf8"/>
+  <text x="617" y="438" class="heading purple">Codex</text>
+  <text x="1020" y="437" text-anchor="end" class="label purple">OPTIONAL · EXPERIMENTAL</text>
+  <rect x="617" y="462" width="375" height="93" rx="10" fill="#fff"/>
+  <text x="637" y="492" class="heading purple">Codex adapter</text>
+  <text x="637" y="519">Checks desktop compatibility and</text>
+  <text x="637" y="542">verifies the local host identity.</text>
+  <path class="link" d="M643 559V600" marker-start="url(#violet)" marker-end="url(#violet)"/>
+  <text x="661" y="585" class="note purple">Private Unix socket</text>
+  <rect x="617" y="604" width="375" height="119" rx="10" fill="#fff"/>
+  <text x="637" y="636" class="heading purple">Shared Codex host</text>
+  <text x="637" y="664">Also serves the desktop app.</text>
+  <text x="637" y="687">Owns task history, permissions,</text>
+  <text x="637" y="710">approvals and voice signaling.</text>
+  <path d="M593 769H1044" stroke="#a396c3" stroke-width="1.6" stroke-dasharray="6 5"/>
+  <rect x="724" y="757" width="171" height="24" fill="#f0edf8"/>
+  <text x="810" y="774" text-anchor="middle" class="label purple">NETWORK</text>
+  <path class="link" d="M643 727V810" marker-start="url(#violet)" marker-end="url(#violet)"/>
+  <path class="link" d="M996 511H1018V866H996" marker-start="url(#violet)" marker-end="url(#violet)"/>
+  <rect x="617" y="814" width="375" height="101" rx="10" fill="#5c468c"/>
+  <text x="637" y="845" class="heading light">OpenAI services</text>
+  <text x="637" y="872" class="light">Tasks through the shared host</text>
+  <text x="637" y="895" class="light">Live audio through WebRTC</text>
+</svg>

@@ -12,13 +12,20 @@ const root=new Container();app.stage.addChild(root);
 let head=new Container(),eyes=new Container(),mouth=new Graphics(),brows=new Graphics(),blush=new Graphics();
 let expression='neutral',targetLevel=0,level=0,state='idle',visible=true,reduced=false,blink=1,time=0,lastLevel=0;
 let layers:{sprite:Sprite;layer:Layer}[]=[],generation=0;
+let artWidth=800,artHeight=1000;
+const textures=new Map<string,Texture>();
+function clearCharacter(){
+ root.removeChildren().forEach(child=>child.destroy({children:true}));
+ for(const texture of textures.values())texture.destroy(true);
+ textures.clear();layers=[];
+}
 let palette='teal';
 const palettes:Record<string,Record<number,number>>={teal:{},plum:{[0x273b47]:0x3f2d44,[0x304d58]:0x64425e,[0x466a70]:0x875f7b,[0x3d616a]:0x79516e,[0x405b63]:0x684c65,[0x376b65]:0x886140},copper:{[0x273b47]:0x53382e,[0x304d58]:0x85563c,[0x466a70]:0xaa7851,[0x3d616a]:0x996648,[0x405b63]:0x5e6854,[0x376b65]:0x5c7856},midnight:{[0x273b47]:0x242936,[0x304d58]:0x363e50,[0x466a70]:0x56627d,[0x3d616a]:0x48566b,[0x405b63]:0x485873,[0x376b65]:0x526c99}};
 function path(draw:(g:Graphics)=>void,color:number,parent:Container=root){const g=new Graphics();draw(g);g.fill(palettes[palette]?.[color]??color);parent.addChild(g);return g;}
 function ellipse(x:number,y:number,w:number,h:number,c:number,parent:Container=root){return path(g=>g.ellipse(x,y,w,h),c,parent);}
 function line(draw:(g:Graphics)=>void,color:number,width:number,parent:Container){const g=new Graphics();draw(g);g.stroke({color,width,cap:'round',join:'round'});parent.addChild(g);return g;}
 function original(){
- root.removeChildren().forEach(c=>c.destroy({children:true}));layers=[];
+ clearCharacter();artWidth=800;artHeight=1000;
  // Back hair, shoulders, and clothing stay distinct from the face rig.
  path(g=>g.moveTo(196,276).bezierCurveTo(170,45,650,23,626,325).lineTo(655,740).bezierCurveTo(552,846,241,826,149,704).closePath(),0x273b47);
  path(g=>g.moveTo(245,593).bezierCurveTo(154,609,97,670,82,985).lineTo(718,985).bezierCurveTo(704,677,650,615,550,593).closePath(),0xeae9df);
@@ -57,25 +64,35 @@ function original(){
  path(g=>g.roundRect(-8,-30,16,60,8),0xd7bd78,pin);ellipse(0,-12,10,10,0xf8e4a5,pin);
  for(const x of [222,578]){line(g=>g.moveTo(x,421).lineTo(x,459),0xd8b878,3,head);ellipse(x,465,7,13,0xf3d797,head);}
 }
-function fit(){const s=Math.min(innerWidth/800,innerHeight/1000);root.scale.set(s);root.position.set((innerWidth-800*s)/2,innerHeight-1000*s);}
+function fit(){
+ const s=Math.min(innerWidth/artWidth,innerHeight/artHeight);
+ root.scale.set(s);root.position.set((innerWidth-artWidth*s)/2,innerHeight-artHeight*s);
+}
 original();fit();window.addEventListener('resize',fit);
 async function character(c:Character){
  const id=++generation;
  if(c.procedural){palette=c.palette??'teal';original();fit();return;}
- const loaded=await Promise.all(c.layers.map(async l=>{const img=new Image();const src=c.assets?.[l.image];if(!src?.startsWith('data:image/png;base64,'))throw new Error('Missing image');img.src=src;await img.decode();return {layer:l,texture:Texture.from(img)};}));
+ // Match the importer's decoded image budget. Layers can share the same PNG.
+ const names=new Set(c.layers.map(layer=>layer.image));
+ const loaded=await Promise.all(Array.from(names,async name=>{
+  const img=new Image(),src=c.assets?.[name];
+  if(!src?.startsWith('data:image/png;base64,'))throw new Error('Missing image');
+  img.src=src;await img.decode();return {name,img};
+ }));
  if(id!==generation)return;
- root.removeChildren().forEach(n=>n.destroy({children:true,texture:true,textureSource:true}));layers=[];
- for(const {layer,texture} of loaded.sort((a,b)=>a.layer.z-b.layer.z)){
-  const sprite=new Sprite(texture);sprite.position.set(layer.x,layer.y);sprite.pivot.set(layer.pivot_x,layer.pivot_y);root.addChild(sprite);layers.push({sprite,layer});
+ clearCharacter();
+ for(const {name,img} of loaded)textures.set(name,Texture.from(img));
+ for(const layer of [...c.layers].sort((a,b)=>a.z-b.z)){
+  const sprite=new Sprite(textures.get(layer.image)!);sprite.position.set(layer.x,layer.y);sprite.pivot.set(layer.pivot_x,layer.pivot_y);root.addChild(sprite);layers.push({sprite,layer});
  }
- const s=Math.min(innerWidth/c.width,innerHeight/c.height);root.scale.set(s);root.position.set((innerWidth-c.width*s)/2,innerHeight-c.height*s);
+ artWidth=c.width;artHeight=c.height;fit();
 }
 const event=(e:Bridge)=>{
  if(e.expression)expression=e.expression;
  if(e.state)state=e.state;
  if(e.level!==undefined){targetLevel=Math.min(1,Math.max(0,e.level));lastLevel=performance.now();}
  if(e.reducedMotion!==undefined)reduced=e.reducedMotion;
- if(e.visible!==undefined){visible=e.visible;if(visible)app.ticker.start();else app.ticker.stop();}
+ if(e.visible!==undefined){visible=e.visible;if(visible&&!document.hidden)app.ticker.start();else app.ticker.stop();}
  if(e.character)character(e.character).catch(()=>window.webkit?.messageHandlers.character.postMessage({type:'error',message:'Character textures could not be loaded.'}));
 };
 app.ticker.add(t=>{
@@ -85,9 +102,15 @@ app.ticker.add(t=>{
  level+=(targetLevel-level)*Math.min(1,t.deltaMS/(targetLevel>level?45:110));
  const blinkTime=time%4.9;blink=blinkTime>4.65?Math.max(.04,Math.abs(blinkTime-4.775)/.125):1;
  if(layers.length){
+  let mouthSprite:Sprite|undefined,distance=Infinity;
+  for(const {sprite,layer} of layers){
+   if(layer.role!=='mouth'||layer.openness==null||(layer.expression&&layer.expression!==expression))continue;
+   const delta=Math.abs(layer.openness-level);
+   if(delta<distance){distance=delta;mouthSprite=sprite;}
+  }
   for(const {sprite,layer} of layers){sprite.visible=!layer.expression||layer.expression===expression;
    if(layer.role==='eyes')sprite.scale.y=blink;
-   if(layer.role==='mouth'&&layer.openness!==undefined){const values=layers.filter(n=>n.layer.role==='mouth'&&(!n.layer.expression||n.layer.expression===expression));const closest=values.reduce((a,b)=>Math.abs((a.layer.openness??0)-level)<Math.abs((b.layer.openness??0)-level)?a:b,values[0]);sprite.visible=sprite.visible&&sprite===closest?.sprite;}
+   if(layer.role==='mouth'&&layer.openness!=null)sprite.visible=sprite===mouthSprite;
   }return;
  }
  head.rotation=reduced?0:Math.sin(time*.85)*.012;
@@ -106,5 +129,14 @@ app.ticker.add(t=>{
 });
 const visibility=()=>{if(document.hidden)app.ticker.stop();else if(visible)app.ticker.start();};
 document.addEventListener('visibilitychange',visibility);
-return {event, dispose:()=>{generation++;window.removeEventListener('resize',fit);document.removeEventListener('visibilitychange',visibility);app.destroy(true,{children:true,texture:true,textureSource:true});}};
+return {
+ event,
+ status:()=>({textures:textures.size,layers:layers.length,scale:root.scale.x}),
+ dispose:()=>{
+  generation++;
+  window.removeEventListener('resize',fit);
+  document.removeEventListener('visibilitychange',visibility);
+  clearCharacter();app.destroy(true,{children:true});
+ }
+};
 }

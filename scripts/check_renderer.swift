@@ -21,21 +21,24 @@ final class RendererCheck: NSObject, WKScriptMessageHandler, WKNavigationDelegat
   var slowRadius = 0.0
   var fastTurn = false
   let portraitOnly = CommandLine.arguments.last == "--portrait-only"
+  let importsOnly = CommandLine.arguments.last == "--imports-only"
   func run(_ path: String) {
     studio = path.hasSuffix("studio.html")
     let controller = WKUserContentController()
     controller.add(self, name: "character")
     let configuration = WKWebViewConfiguration()
     configuration.userContentController = controller
+    configuration.websiteDataStore = .nonPersistent()
     web = WKWebView(frame: NSRect(x: 0, y: 0, width: studio ? 300 : 700, height: studio ? 540 : 1100), configuration: configuration)
     web.navigationDelegate = self
     window = NSWindow(contentRect: web.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     window.contentView = web
+    window.center()
     window.orderFrontRegardless()
     let url = URL(fileURLWithPath: path)
     web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
     DispatchQueue.main.asyncAfter(deadline: .now() + 90) {
-      self.web.evaluateJavaScript("JSON.stringify(window.characterStatus())") { result, _ in
+      self.web.evaluateJavaScript("JSON.stringify({visibility:document.visibilityState,...window.characterStatus()})") { result, _ in
         self.fail("renderer check timed out in phase \(self.phase): \(result ?? "no status")")
       }
     }
@@ -43,7 +46,7 @@ final class RendererCheck: NSObject, WKScriptMessageHandler, WKNavigationDelegat
   func fail(_ message: String) -> Never { print("FAIL:", message); exit(1) }
   func command(_ js: String) { web.evaluateJavaScript(js) { _, error in if let error { self.fail(error.localizedDescription) } } }
   func capture(_ gesture: String) {
-    guard !studio, CommandLine.arguments.count >= 3 else { return }
+    guard !studio, !importsOnly, CommandLine.arguments.count >= 3 else { return }
     snapshots += 1
     web.takeSnapshot(with: nil) { image, error in
       defer { self.snapshots -= 1 }
@@ -68,6 +71,7 @@ final class RendererCheck: NSObject, WKScriptMessageHandler, WKNavigationDelegat
       case 0:
         if status["loaded"] as? Bool == true {
           print("PASS: bundled full-body illustration loaded")
+          if self.importsOnly { self.phase = 6; break }
           self.phase = 1
           self.command("window.companion({visualMode:'model',framing:'full',visible:true,expression:'happy'})")
         }
@@ -212,10 +216,45 @@ final class RendererCheck: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         if !ready {
           self.web.evaluateJavaScript("document.querySelectorAll('canvas').length === 0 && document.querySelector('.ari-art').naturalWidth > 0") { value, error in
             guard error == nil, value as? Bool == true else { self.fail("3D canvas was not disposed") }
-            print("PASS: illustration fallback disposes 3D canvas")
-            exit(0)
+            if !self.importsOnly { print("PASS: illustration fallback disposes 3D canvas") }
+            if self.studio { exit(0) }
+            self.phase = 9
+            self.command("""
+              (() => {
+                const image = document.createElement('canvas').toDataURL();
+                const layer = {image:'shared.png',x:0,y:0,z:0,pivot_x:0,pivot_y:0,role:'static'};
+                window.companion({character:{id:'test',width:512,height:128,
+                  assets:{'shared.png':image},layers:[layer,{...layer,z:1}]}});
+              })()
+              """)
+            self.poll()
           }
           return
+        }
+      case 9:
+        if status["layers"] as? Int == 2 {
+          guard status["textures"] as? Int == 1 else { self.fail("duplicate PNG textures") }
+          self.web.evaluateJavaScript("""
+            window.dispatchEvent(new Event('resize'));
+            Math.abs(window.characterStatus().scale - Math.min(innerWidth/512,innerHeight/128)) < 1e-6
+            """) { value, error in
+            guard error == nil, value as? Bool == true else { self.fail("imported canvas resized incorrectly") }
+            self.phase = 10
+            self.command("window.companion({character:{id:'test-palette',procedural:true}})")
+            self.poll()
+          }
+          return
+        }
+      case 10:
+        if status["textures"] as? Int == 0 && status["layers"] as? Int == 0 {
+          print("PASS: imported layers share PNGs, resize correctly and release textures")
+          self.phase = 11
+          self.command("window.companion({character:{id:'ari'},visualMode:'illustration'})")
+        }
+      case 11:
+        if status["kind"] as? String == "ari", status["loaded"] as? Bool == true {
+          print("PASS: restored Ari after imported character swaps")
+          exit(0)
         }
       default: break
       }
@@ -239,7 +278,7 @@ final class RendererCheck: NSObject, WKScriptMessageHandler, WKNavigationDelegat
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fail(error.localizedDescription) }
 }
 guard (2...3).contains(CommandLine.arguments.count) || (CommandLine.arguments.count == 4 && CommandLine.arguments[3] == "--portrait-only") else {
-  print("Usage: swift scripts/check_renderer.swift <built-renderer/index.html> [snapshot-directory] [--portrait-only]"); exit(2)
+  print("Usage: swift scripts/check_renderer.swift <built-renderer/index.html> [--imports-only | snapshot-directory [--portrait-only]]"); exit(2)
 }
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)

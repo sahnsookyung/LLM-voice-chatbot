@@ -9,7 +9,7 @@ from .behavior import GesturePolicy
 from .capabilities import AVATAR_ACTIONS, allows_avatar_request, capability_prompt
 from .capture import CaptureSession
 from .characters import load_character
-from .config import PROFILES
+from .config import PROFILES, model_ready
 from .diagnostics import Timings, memory_snapshot
 from .protocol import audio_packet
 from .speech_settings import SpeechSettings
@@ -23,11 +23,26 @@ class Session(CaptureSession):
         self.send, self.send_audio = send, send_audio
         self.dialogue, self.speech = dialogue, speech
         self.conversation = conversation or store.create_conversation()
+        self.new_conversation = conversation is None
         self.gestures = GesturePolicy()
         self.avatar_mode = "illustration"
         self.avatar_visible = True
         self.reduced_motion = False
         self.profile = store.setting("profile", "everyday")
+        self.available_profiles = [
+            key
+            for key, value in PROFILES.items()
+            if config.demo or model_ready(config.models / value.model)
+        ]
+        if self.profile not in PROFILES:
+            self.profile = "everyday"
+        self.profile_notice = ""
+        if self.profile not in self.available_profiles:
+            if "quiet" in self.available_profiles:
+                self.profile = "quiet"
+                self.profile_notice = "Everyday is missing. Using Quiet for this session."
+            else:
+                self.profile_notice = f"{self.profile.capitalize()} is missing. Install it or choose an installed model in Settings."
         self.settings = SpeechSettings.load(store)
         self.language = self.settings.reply_language
         self.timings = Timings()
@@ -80,7 +95,11 @@ class Session(CaptureSession):
         self.sent_samples = self.acked = 0
         self.boundaries.clear()
         self.store.add_message(self.conversation, "assistant", "", self.turn_id)
-        await self.event("turn", conversation_id=self.conversation, user_text=text)
+        try:
+            await self.event("turn", conversation_id=self.conversation, user_text=text)
+        except BaseException:
+            self.store.interrupt_pending(self.turn_id)
+            raise
         self.task = asyncio.create_task(self.generate(speak, text))
 
     async def generate(self, speak, request):
@@ -89,7 +108,7 @@ class Session(CaptureSession):
         first_audio = None
         clauses = asyncio.Queue(maxsize=4)
         audio = AudioReservoir()
-        speaker = producer = None
+        speaker = None
         completed = False
         try:
             character = load_character(self.config, self.character_id)
@@ -238,6 +257,8 @@ class Session(CaptureSession):
                         time.monotonic() - synthesis_started - blocked_seconds,
                         audio_seconds=generated_samples / 24000,
                     )
+                    if not generated_samples:
+                        raise SetupRequired("No audio was generated for this reply.")
                     clause_index += 1
                     await audio.put((b"", clause))
                 await audio.put(None)
@@ -328,9 +349,13 @@ class Session(CaptureSession):
             )
             await self.event("state", state="listening" if self.listening else "idle")
         except asyncio.CancelledError:
-            self.store.update_message(identifier, self.generated, self.delivered, "interrupted")
+            if not completed:
+                self.store.update_message(identifier, self.generated, self.delivered, "interrupted")
             raise
         except Exception as error:  # noqa: BLE001 — return a safe error across the client boundary
+            if completed:
+                return
+            self.boundaries.clear()
             self.store.update_message(identifier, self.generated, self.delivered, "interrupted")
             message = (
                 str(error)
@@ -340,13 +365,12 @@ class Session(CaptureSession):
             await self.event("cancel")
             await self.event("error", message=message)
         finally:
-            for stage in (producer, speaker):
-                if stage and not stage.done():
-                    stage.cancel()
-                if stage:
-                    await asyncio.gather(stage, return_exceptions=True)
-            if speaker and not completed:
-                await self.speech.cancel()
+            if speaker:
+                if not speaker.done():
+                    speaker.cancel()
+                await asyncio.gather(speaker, return_exceptions=True)
+                if not completed:
+                    await self.speech.cancel()
             self.last_activity = time.monotonic()
 
     def apply_ack(self):
@@ -359,7 +383,9 @@ class Session(CaptureSession):
             self.store.update_message(self.turn_id, self.generated, self.delivered, "generating")
 
     def acknowledge(self, turn, samples):
-        if turn != self.turn_id or samples < self.acked or samples > self.sent_samples:
+        if not self.task or self.task.done() or turn != self.turn_id:
+            return
+        if samples < self.acked or samples > self.sent_samples:
             return
         self.acked = samples
         self.apply_ack()
@@ -368,14 +394,27 @@ class Session(CaptureSession):
     async def stop(self, status="interrupted"):
         if self.task and not self.task.done():
             # Playback cancellation is sent before any potentially slow worker cleanup.
-            await self.event("cancel")
+            task, identifier = self.task, self.turn_id
+            self.boundaries.clear()
             self.dialogue.invalidate_cache()
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
-            await self.speech.cancel()
+            task.cancel()
+            try:
+                await self.event("cancel")
+            finally:
+                await asyncio.gather(task, return_exceptions=True)
+                # Stopping before the coroutine first runs bypasses its finally block.
+                self.store.interrupt_pending(identifier)
+            if self.task is not task:
+                return
         self.task = None
 
     async def set_profile(self, profile):
+        if not self.config.demo and not model_ready(self.config.models / PROFILES[profile].model):
+            await self.event(
+                "notice", message=f"{profile.capitalize()} is missing. Install it first."
+            )
+            return
+        await self.cancel_preparation()
         await self.stop()
         await self.dialogue.unload()
         self.profile = profile
@@ -439,6 +478,8 @@ class Session(CaptureSession):
             pass
 
     async def close(self):
+        if self.closed:
+            return
         self.closed = True
         self.housekeeping.cancel()
         await asyncio.gather(self.housekeeping, return_exceptions=True)
@@ -449,3 +490,5 @@ class Session(CaptureSession):
         await self.recognizer.close()
         await self.dialogue.close()
         await self.speech.close()
+        if self.new_conversation and self.turn_id is None:
+            self.store.delete_empty_conversation(self.conversation)

@@ -1,9 +1,15 @@
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(os.environ.get("LVC_ROOT", Path(__file__).resolve().parents[2]))
+
+
+def runtime_environment():
+    """Keep shell credentials and the app's bearer token out of child processes."""
+    keys = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TZ")
+    return {name: os.environ[name] for name in keys if name in os.environ}
 
 
 def model_ready(path: Path) -> bool:
@@ -17,7 +23,7 @@ def model_ready(path: Path) -> bool:
             else {"model.safetensors"}
         )
         return bool(files) and all((path / name).is_file() for name in files)
-    except (ValueError, KeyError, OSError):
+    except (ValueError, KeyError, OSError, AttributeError, TypeError):
         return False
 
 
@@ -40,7 +46,7 @@ class Config:
     data: Path = Path(
         os.environ.get("LVC_DATA", Path.home() / "Library/Application Support/LocalVoiceCompanion")
     )
-    token: str = os.environ.get("LVC_TOKEN", "")
+    token: str = field(default_factory=lambda: os.environ.get("LVC_TOKEN", ""), repr=False)
     demo: bool = False
     idle_seconds: float = 600
     audio_window_samples: int = 24000
